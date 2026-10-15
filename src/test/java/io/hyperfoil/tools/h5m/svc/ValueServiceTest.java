@@ -2613,4 +2613,195 @@ public class ValueServiceTest extends FreshDb {
         }
     }
 
+    @Test
+    public void getAlignedValues_uploadOrder_ignoresDomain() throws HeuristicRollbackException, SystemException, HeuristicMixedException, RollbackException, NotSupportedException {
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity rangeNode = new JqNode("range", ".r", rootNode);
+        rangeNode.persist();
+        NodeEntity domainNode = new JqNode("domain", ".d", rootNode);
+        domainNode.persist();
+        NodeEntity fingerprintNode = new JqNode("fingerprint", ".f", rootNode);
+        fingerprintNode.persist();
+
+        // Upload order is deliberately NOT domain order (30, 10, 20).
+        // Root payloads exercise each upload-label source: timing.start,
+        // env.BUILD_ID, and bare fallback.
+        String[] payloads = {
+                "{\"timing\":{\"start\":\"2022-01-31T12:44:35Z\"}}",
+                "{\"env\":{\"BUILD_ID\":50}}",
+                "{}"};
+        double[][] uploads = {{30, 1}, {10, 2}, {20, 3}};
+        for (int i = 0; i < 3; i++) {
+            ValueEntity rootValue = new ValueEntity(null, rootNode, JqValues.parse(payloads[i]));
+            rootValue.persist();
+            new ValueEntity(null, rangeNode, JqNumber.of(uploads[i][1]), List.of(rootValue)).persist();
+            new ValueEntity(null, domainNode, JqNumber.of(uploads[i][0]), List.of(rootValue)).persist();
+            new ValueEntity(null, fingerprintNode, JqString.of("fp"), List.of(rootValue)).persist();
+        }
+        tm.commit();
+
+        List<JqValue> rows = valueService.getAlignedValues(rangeNode.id, 0L, fingerprintNode.id);
+        assertEquals(3, rows.size(), "should return one row per upload: " + rows);
+        // Upload order preserved: ranges 1, 2, 3 (not domain-sorted)
+        String[] expectedLabels = {"22-01-31", "b50", "#3"};
+        for (int i = 0; i < 3; i++) {
+            JqValue range = rows.get(i).getField("range");
+            assertNotNull(range, "row should carry the range value: " + rows.get(i));
+            assertEquals(i + 1, range.asDouble(0), 0.01, "wrong range at row " + i);
+            // The fixture's fingerprint node is named "fingerprint" with value "fp";
+            // getField returns JqNull.NULL (non-null) for missing keys, so an
+            // assertNotNull on the value would pass vacuously.
+            assertEquals("fp", rows.get(i).getField("fingerprint").asText(),
+                    "row should carry the fingerprint value: " + rows.get(i));
+            assertTrue(rows.get(i).getField("domain") == null || rows.get(i).getField("domain").isNull(),
+                    "upload-ordered rows must not carry a domain field");
+            JqValue uploaded = rows.get(i).getField(ValueService.UPLOADED_FIELD);
+            assertNotNull(uploaded, "row should carry the upload label: " + rows.get(i));
+            assertEquals(expectedLabels[i], uploaded.asText(), "wrong upload label at row " + i);
+        }
+    }
+
+    @Test
+    public void getAlignedValues_numericDomain_sortedNumerically() throws HeuristicRollbackException, SystemException, HeuristicMixedException, RollbackException, NotSupportedException {
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity rangeNode = new JqNode("range", ".r", rootNode);
+        rangeNode.persist();
+        NodeEntity domainNode = new JqNode("domain", ".d", rootNode);
+        domainNode.persist();
+
+        // Insert out of numeric order: domain values 9, 10, 2, 100
+        double[][] uploads = {{9, 90}, {10, 100}, {2, 20}, {100, 1000}};
+        for (double[] upload : uploads) {
+            ValueEntity rootValue = new ValueEntity(null, rootNode, JqValues.parse("{}"));
+            rootValue.persist();
+            new ValueEntity(null, rangeNode, JqNumber.of(upload[1]), List.of(rootValue)).persist();
+            new ValueEntity(null, domainNode, JqNumber.of(upload[0]), List.of(rootValue)).persist();
+        }
+        tm.commit();
+
+        List<JqValue> rows = valueService.getAlignedValues(rangeNode.id, domainNode.id, 0L, null);
+        assertEquals(4, rows.size());
+        // Must be sorted numerically: 2, 9, 10, 100 (not lexicographically: 10, 100, 2, 9)
+        double[] expectedDomains = {2, 9, 10, 100};
+        double[] expectedRanges = {20, 90, 100, 1000};
+        for (int i = 0; i < 4; i++) {
+            assertEquals(expectedDomains[i], rows.get(i).getField("domain").asDouble(0), 0.01,
+                    "wrong domain order at row " + i);
+            assertEquals(expectedRanges[i], rows.get(i).getField("range").asDouble(0), 0.01,
+                    "wrong range at row " + i);
+        }
+    }
+
+    @Test
+    public void getAlignedValues_numericStringDomain_sortedNumerically() throws HeuristicRollbackException, SystemException, HeuristicMixedException, RollbackException, NotSupportedException {
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity rangeNode = new JqNode("range", ".r", rootNode);
+        rangeNode.persist();
+        NodeEntity domainNode = new JqNode("domain", ".d", rootNode);
+        domainNode.persist();
+
+        // Domains as JSON strings ("9", not 9): the raw JSON text is quoted
+        // ("\"9\""), which never parses as a number -- sorting must go through
+        // the parsed value's tryDouble(), not the raw text.
+        String[][] uploads = {{"9", "90"}, {"10", "100"}, {"2", "20"}, {"100", "1000"}};
+        for (String[] upload : uploads) {
+            ValueEntity rootValue = new ValueEntity(null, rootNode, JqValues.parse("{}"));
+            rootValue.persist();
+            new ValueEntity(null, rangeNode, JqNumber.of(Double.parseDouble(upload[1])), List.of(rootValue)).persist();
+            new ValueEntity(null, domainNode, JqString.of(upload[0]), List.of(rootValue)).persist();
+        }
+        tm.commit();
+
+        List<JqValue> rows = valueService.getAlignedValues(rangeNode.id, domainNode.id, 0L, null);
+        assertEquals(4, rows.size());
+        // Numeric order even for string domains: 2, 9, 10, 100
+        String[] expectedDomains = {"2", "9", "10", "100"};
+        double[] expectedRanges = {20, 90, 100, 1000};
+        for (int i = 0; i < 4; i++) {
+            assertEquals(expectedDomains[i], rows.get(i).getField("domain").asText(),
+                    "wrong domain order at row " + i);
+            assertEquals(expectedRanges[i], rows.get(i).getField("range").asDouble(0), 0.01,
+                    "wrong range at row " + i);
+        }
+    }
+
+    @Test
+    public void getAlignedValues_mixedDomain_numbersSortBeforeStrings() throws HeuristicRollbackException, SystemException, HeuristicMixedException, RollbackException, NotSupportedException {
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity rangeNode = new JqNode("range", ".r", rootNode);
+        rangeNode.persist();
+        NodeEntity domainNode = new JqNode("domain", ".d", rootNode);
+        domainNode.persist();
+
+        // Mixed domain types: numbers and strings. jq cross-type ordering
+        // must place all numbers (numerically) before all non-numbers
+        // (lexicographically) -- not leave it to ASCII accident.
+        Object[][] uploads = {
+                {"ABC", 100.0},
+                {1, 1.0},
+                {"2", 2.0},
+                {10, 10.0}};
+        for (Object[] upload : uploads) {
+            ValueEntity rootValue = new ValueEntity(null, rootNode, JqValues.parse("{}"));
+            rootValue.persist();
+            new ValueEntity(null, rangeNode, JqNumber.of((Double) upload[1]), List.of(rootValue)).persist();
+            JqValue domain = upload[0] instanceof String s ? JqString.of(s) : JqNumber.of((Integer) upload[0]);
+            new ValueEntity(null, domainNode, domain, List.of(rootValue)).persist();
+        }
+        tm.commit();
+
+        List<JqValue> rows = valueService.getAlignedValues(rangeNode.id, domainNode.id, 0L, null);
+        assertEquals(4, rows.size());
+        // Numbers first in numeric order (1, 2, 10), then strings ("ABC");
+        // asText() of 1.0 is "1", of the string "2" is "2".
+        String[] expectedDomains = {"1", "2", "10", "ABC"};
+        double[] expectedRanges = {1, 2, 10, 100};
+        for (int i = 0; i < 4; i++) {
+            assertEquals(expectedDomains[i], rows.get(i).getField("domain").asText(),
+                    "wrong domain order at row " + i);
+            assertEquals(expectedRanges[i], rows.get(i).getField("range").asDouble(0), 0.01,
+                    "wrong range at row " + i);
+        }
+    }
+
+    @Test
+    public void getAlignedValues_multipleValuesPerUpload_picksEarliest() throws HeuristicRollbackException, SystemException, HeuristicMixedException, RollbackException, NotSupportedException {
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity rangeNode = new JqNode("range", ".r", rootNode);
+        rangeNode.persist();
+
+        // One upload, two range values from the same node (SPLIT-style
+        // fan-out). DISTINCT ON / GROUP BY without an order rule would pick
+        // an arbitrary one; the contract is earliest (smallest id) wins.
+        ValueEntity root = new ValueEntity(null, rootNode, JqValues.parse("{}"));
+        root.persist();
+        new ValueEntity(null, rangeNode, JqNumber.of(5), List.of(root)).persist();
+        new ValueEntity(null, rangeNode, JqNumber.of(9), List.of(root)).persist();
+        tm.commit();
+
+        List<JqValue> rows = valueService.getAlignedValues(rangeNode.id, 0L, null);
+        assertEquals(1, rows.size(), "one row per upload regardless of value count: " + rows);
+        assertEquals(5, rows.get(0).getField("range").asDouble(0), 0.01,
+                "earliest value (smallest id) must win the dedup: " + rows.get(0));
+    }
+
+    @Test
+    public void uploadLabelPrefersTimingOverBuildId() {
+        JqValue both = JqValues.parse("{\"timing\":{\"start\":\"2024-04-15T16:10:40Z\"},\"env\":{\"BUILD_ID\":151}}");
+        assertEquals("24-04-15", ValueService.uploadLabel(both, 7));
+        assertEquals("b151", ValueService.uploadLabel(JqValues.parse("{\"env\":{\"BUILD_ID\":151}}"), 7));
+        assertEquals("#7", ValueService.uploadLabel(JqValues.parse("{}"), 7));
+        assertEquals("#7", ValueService.uploadLabel(null, 7));
+    }
+
 }
