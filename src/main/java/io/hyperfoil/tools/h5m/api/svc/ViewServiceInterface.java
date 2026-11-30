@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.h5m.api.svc;
 
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.h5m.api.PageResponse;
 import io.hyperfoil.tools.h5m.api.View;
 
 import java.util.List;
@@ -60,4 +61,16 @@ public interface ViewServiceInterface {
      * @return A list of JSON objects, one per upload.
      */
     List<JqValue> getViewData(long folderId, Long viewId);
+
+    /**
+     * Gets one page of the filtered pivoted data for a view.
+     * Rows are one per upload, ordered by upload (root value) id ascending.
+     *
+     * @param folderId The folder ID.
+     * @param viewId The view ID.
+     * @param page Zero-based page index.
+     * @param size Number of rows per page.
+     * @return The requested page. A page beyond the last one has empty items and a correct total.
+     */
+    PageResponse<JqValue> getViewData(long folderId, Long viewId, int page, int size);
 }

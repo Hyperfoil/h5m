@@ -649,6 +649,21 @@ public class ValueService implements ValueServiceInterface {
     @Override
     @Transactional
     public List<JqValue> getGroupedValues(Long nodeId, Long valueId, List<Long> filterNodeIds, Map<Long,JqValue> fingerprints, Long sortByNodeId) {
+        return getGroupedValues(nodeId, valueId, filterNodeIds, fingerprints, sortByNodeId, null, null);
+    }
+
+    /**
+     * Same as the unpaged variant, but restricts the result to a page of root values (one per upload).
+     * Roots are ordered by id ascending and the limit is applied before the recursive CTE walks the
+     * descendants, so the cost scales with the page size and not with the total number of uploads.
+     *
+     * @param offset number of root values to skip, or null for no paging
+     * @param limit maximum number of root values to include, or null for no paging
+     */
+    @Transactional
+    public List<JqValue> getGroupedValues(Long nodeId, Long valueId, List<Long> filterNodeIds, Map<Long,JqValue> fingerprints, Long sortByNodeId, Long offset, Integer limit) {
+        boolean paged = offset != null && limit != null;
+        String rootPage = paged ? " order by id asc limit :limit offset :offset" : "";
         String nodeFilter = filterNodeIds != null && !filterNodeIds.isEmpty() ? "node_id in (:nodeIds)" : "";
         String parentValueCte = valueId != null ? switch(db.kind()) {
             case SQLITE ->
@@ -697,7 +712,7 @@ public class ValueService implements ValueServiceInterface {
         } : "";
         String sortJoin    = sortByNodeId != null ? "left join root_sort rs on b.root_id = rs.root_id" : "";
         String sortGroupBy = sortByNodeId != null ? ", rs.sort_num, rs.sort_txt" : "";
-        String sortOrder   = sortByNodeId != null ? "order by rs.sort_num asc nulls last, rs.sort_txt asc" : "";
+        String sortOrder   = sortByNodeId != null ? "order by rs.sort_num asc nulls last, rs.sort_txt asc" : (paged ? "order by b.root_id asc" : "");
         String fingerPrintWhere = "";
         List<Long> fingerprintIds = fingerprints!=null ? new ArrayList<>(fingerprints.keySet()) : Collections.emptyList();
         if(!fingerprintIds.isEmpty()){
@@ -723,7 +738,7 @@ public class ValueService implements ValueServiceInterface {
                 with recursive ANCESTOR_CTE tree(id,node_id,root_id,idx,data) as (
                     select v.id,v.node_id,ve.parent_id as root_id,v.idx,CAST(v.data AS TEXT) as data
                         from value_edge ve left join value v on ve.child_id = v.id
-                        where ve.parent_id in (select id from value where node_id = :nodeId) ANCESTOR_FILTER
+                        where ve.parent_id in (select id from value where node_id = :nodeId ROOT_PAGE) ANCESTOR_FILTER
                     union
                     select v.id,v.node_id,t.root_id,v.idx,CAST(v.data AS TEXT) as data
                         from value v join value_edge ve on v.id = ve.child_id join tree t on ve.parent_id = t.id
@@ -741,7 +756,7 @@ public class ValueService implements ValueServiceInterface {
                 with recursive ANCESTOR_CTE tree(id,node_id,root_id,idx,data) as (
                     select v.id,v.node_id,ve.parent_id as root_id,v.idx,convert_from(v.data, 'UTF-8')::jsonb as data
                         from value_edge ve left join value v on ve.child_id = v.id
-                        where ve.parent_id in (select id from value where node_id = :nodeId) ANCESTOR_FILTER
+                        where ve.parent_id in (select id from value where node_id = :nodeId ROOT_PAGE) ANCESTOR_FILTER
                     union
                     select v.id,v.node_id,t.root_id,v.idx,convert_from(v.data, 'UTF-8')::jsonb as data
                         from value v join value_edge ve on v.id = ve.child_id join tree t on ve.parent_id = t.id
@@ -757,6 +772,7 @@ public class ValueService implements ValueServiceInterface {
             default -> "";
         }).replace("ANCESTOR_CTE",parentValueCte)
             .replace("ANCESTOR_FILTER",parentValueFilter)
+            .replace("ROOT_PAGE", rootPage)
             .replace("NODE_FILTER", filter).replace("SORT_CTE", sortCte)
             .replace("SORT_JOIN", sortJoin).replace("SORT_GROUPBY", sortGroupBy).replace("SORT_ORDER", sortOrder);
 
@@ -764,6 +780,10 @@ public class ValueService implements ValueServiceInterface {
                 queryStr, String.class
         ).setParameter("nodeId", nodeId);
         if (valueId != null) query.setParameter("valueId", valueId);
+        if (paged) {
+            query.setParameter("limit", limit);
+            query.setParameter("offset", offset);
+        }
         if (filterNodeIds != null && !filterNodeIds.isEmpty()) query.setParameter("nodeIds", filterNodeIds);
         if (sortByNodeId != null)  query.setParameter("sortNodeId", sortByNodeId);
         if(!fingerprintIds.isEmpty()){

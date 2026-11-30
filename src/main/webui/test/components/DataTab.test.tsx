@@ -54,10 +54,18 @@ const emptyDefaultView: View = {
   components: [],
 };
 
-const mockViewData = [
-  { cpu: 42, mem: 1024 },
-  { cpu: 55, mem: 2048 },
-];
+const mockViewData = {
+  items: [
+    { cpu: 42, mem: 1024 },
+    { cpu: 55, mem: 2048 },
+  ],
+  page: 0,
+  size: 50,
+  total: 2,
+  totalPages: 1,
+};
+
+const emptyViewData = { items: [], page: 0, size: 50, total: 0, totalPages: 0 };
 
 const mockNodeGroup = {
   id: 1,
@@ -70,6 +78,10 @@ const mockNodeGroup = {
 };
 
 vi.mock('@client/@tanstack/react-query.gen.ts', () => ({
+  listFoldersOptions: () => ({
+    queryKey: ['listFolders'],
+    queryFn: () => [],
+  }),
   getViewsOptions: () => ({
     queryKey: ['getViews'],
     queryFn: () => mockViews,
@@ -95,7 +107,7 @@ vi.mock('@client/sdk.gen.ts', () => ({
 const { DataTab } = await import('@app/components/DataTab');
 const { createTestQueryClient, renderWithProviders } = await import('../test-utils');
 
-function renderDataTab(views: View[] = mockViews, viewData: unknown[] = mockViewData) {
+function renderDataTab(views: View[] = mockViews, viewData: unknown = mockViewData) {
   const queryClient = createTestQueryClient();
   queryClient.setQueryData(['getViews'], views);
   queryClient.setQueryData(['getViewData'], viewData);
@@ -153,6 +165,16 @@ describe('<DataTab />', () => {
     cleanup();
   });
 
+  it('renders pagination controls showing the server-reported total', async () => {
+    renderDataTab(mockViews, { ...mockViewData, total: 120, totalPages: 3 });
+
+    await waitFor(() => {
+      expect(screen.getByText(/1–50 of 120 items/)).toBeDefined();
+    });
+
+    cleanup();
+  });
+
   it('shows "No views configured" when views list is empty', async () => {
     renderDataTab([]);
 
@@ -164,7 +186,7 @@ describe('<DataTab />', () => {
   });
 
   it('shows "No data available" when view data is empty', async () => {
-    renderDataTab(mockViews, []);
+    renderDataTab(mockViews, emptyViewData);
 
     await waitFor(() => {
       expect(screen.getByText('No data available')).toBeDefined();
