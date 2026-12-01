@@ -872,9 +872,9 @@ public class RestEndpointTest extends FreshDb {
                 .when().get("/api/folder/" + rhivosFolderId + "/view/" + viewId + "/data")
                 .then()
                 .statusCode(200)
-                .body("size()", greaterThan(0))
-                .body("[0].start_time", notNullValue())
-                .body("[0].end_time", notNullValue());
+                .body("items.size()", greaterThan(0))
+                .body("items[0].start_time", notNullValue())
+                .body("items[0].end_time", notNullValue());
     }
 
     @Test
@@ -917,9 +917,101 @@ public class RestEndpointTest extends FreshDb {
                 .when().get("/api/folder/" + rhivosFolderId + "/view/" + viewId + "/data")
                 .then()
                 .statusCode(200)
-                .body("size()", equalTo(2))
-                .body("[0].start_time", notNullValue())
-                .body("[1].start_time", notNullValue());
+                .body("items.size()", equalTo(2))
+                .body("total", equalTo(2))
+                .body("items[0].start_time", notNullValue())
+                .body("items[1].start_time", notNullValue());
+    }
+
+    @Test
+    public void view_data_is_paginated() throws Exception {
+        folderService.importFolder(Path.of("src/test/resources/rhivos/nodes.json"), false);
+        long rhivosFolderId = folderService.find("rhivos-perf-comprehensive").id();
+
+        tm.begin();
+        FolderEntity folder = FolderEntity.find("name", "rhivos-perf-comprehensive").firstResult();
+        Long startTimeNodeId = folder.group.sources.stream()
+                .filter(n -> "start_time".equals(n.name) && n.sources.contains(folder.group.root))
+                .findFirst().get().id;
+        tm.commit();
+
+        String viewJson = viewToJson(new io.hyperfoil.tools.h5m.api.View(
+                null, "paged-view", null,
+                List.of(new io.hyperfoil.tools.h5m.api.ViewComponent(null, startTimeNodeId, null, null, "Start Time", 0))
+        ));
+
+        Long viewId = given()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(viewJson)
+                .when().post("/api/folder/" + rhivosFolderId + "/view")
+                .then()
+                .statusCode(200)
+                .extract().jsonPath().getLong("id");
+
+        for (String runFile : List.of("/rhivos/40375.json", "/rhivos/40376.json")) {
+            try (InputStream is = getClass().getResourceAsStream(runFile)) {
+                JqValue runData = JqValues.parse(is.readAllBytes());
+                processingService.awaitIngestion(valueService.createRootValue(rhivosFolderId, runData), 30, TimeUnit.SECONDS);
+            }
+        }
+
+        String dataUrl = "/api/folder/" + rhivosFolderId + "/view/" + viewId + "/data";
+
+        // First page of size 1: one row, metadata reflects both uploads
+        given().queryParam("page", 0).queryParam("size", 1)
+                .when().get(dataUrl)
+                .then()
+                .statusCode(200)
+                .body("items.size()", equalTo(1))
+                .body("items[0].start_time", notNullValue())
+                .body("page", equalTo(0))
+                .body("size", equalTo(1))
+                .body("total", equalTo(2))
+                .body("totalPages", equalTo(2));
+
+        // Second page: the other upload
+        given().queryParam("page", 1).queryParam("size", 1)
+                .when().get(dataUrl)
+                .then()
+                .statusCode(200)
+                .body("items.size()", equalTo(1))
+                .body("items[0].start_time", notNullValue())
+                .body("total", equalTo(2));
+
+        // Page past the end: empty items, total still correct, not a 404.
+        // This also proves the offset is applied (an ignored offset would return a row).
+        given().queryParam("page", 2).queryParam("size", 1)
+                .when().get(dataUrl)
+                .then()
+                .statusCode(200)
+                .body("items.size()", equalTo(0))
+                .body("total", equalTo(2));
+
+        // Defaults (page 0, size 10) return everything
+        given()
+                .when().get(dataUrl)
+                .then()
+                .statusCode(200)
+                .body("items.size()", equalTo(2))
+                .body("size", equalTo(10))
+                .body("totalPages", equalTo(1));
+    }
+
+    @Test
+    public void view_data_rejects_invalid_paging_params() throws Exception {
+        folderService.importFolder(Path.of("src/test/resources/rhivos/nodes.json"), false);
+        long rhivosFolderId = folderService.find("rhivos-perf-comprehensive").id();
+
+        Long viewId = given()
+                .when().get("/api/folder/" + rhivosFolderId + "/view/")
+                .then()
+                .statusCode(200)
+                .extract().jsonPath().getLong("[0].id");
+        String dataUrl = "/api/folder/" + rhivosFolderId + "/view/" + viewId + "/data";
+
+        given().queryParam("size", 101).when().get(dataUrl).then().statusCode(400);
+        given().queryParam("size", 0).when().get(dataUrl).then().statusCode(400);
+        given().queryParam("page", -1).when().get(dataUrl).then().statusCode(400);
     }
 
     @Test
