@@ -2,6 +2,7 @@ package io.hyperfoil.tools.h5m.svc;
 
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.h5m.api.EphemeralMode;
+import io.hyperfoil.tools.h5m.api.PageResponse;
 import io.hyperfoil.tools.h5m.api.ReservedNamespace;
 import io.hyperfoil.tools.h5m.api.View;
 import io.hyperfoil.tools.h5m.api.ViewComponent;
@@ -9,6 +10,7 @@ import io.hyperfoil.tools.h5m.api.svc.ViewServiceInterface;
 import io.hyperfoil.tools.h5m.entity.FolderEntity;
 import io.hyperfoil.tools.h5m.entity.NodeEntity;
 import io.hyperfoil.tools.h5m.entity.ViewComponentEntity;
+import io.hyperfoil.tools.h5m.entity.ValueEntity;
 import io.hyperfoil.tools.h5m.entity.ViewEntity;
 import io.hyperfoil.tools.h5m.entity.mapper.ApiMapper;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -139,6 +141,16 @@ public class ViewService implements ViewServiceInterface {
     @Override
     @Transactional
     public List<JqValue> getViewData(long folderId, Long viewId) {
+        return loadViewData(folderId, viewId, null, null).items();
+    }
+
+    @Override
+    @Transactional
+    public PageResponse<JqValue> getViewData(long folderId, Long viewId, int page, int size) {
+        return loadViewData(folderId, viewId, page, size);
+    }
+
+    private PageResponse<JqValue> loadViewData(long folderId, Long viewId, Integer page, Integer size) {
         ViewEntity view = em.createQuery(
             "SELECT v FROM folder_view v LEFT JOIN FETCH v.components c LEFT JOIN FETCH c.node WHERE v.id = :id",
             ViewEntity.class
@@ -154,11 +166,20 @@ public class ViewService implements ViewServiceInterface {
             .map(c -> c.node.id)
             .toList();
 
+        boolean paged = page != null && size != null;
         if (nodeIds.isEmpty()) {
-            return List.of();
+            return paged ? PageResponse.of(List.of(), page, size, 0) : new PageResponse<>(List.of(), 0, 0, 0, 0);
         }
 
-        return valueService.getGroupedValues(rootNodeId, nodeIds);
+        if (!paged) {
+            List<JqValue> rows = valueService.getGroupedValues(rootNodeId, nodeIds);
+            return new PageResponse<>(rows, 0, rows.size(), rows.size(), 1);
+        }
+
+        long total = ValueEntity.count("node.id", rootNodeId);
+        List<JqValue> rows = valueService.getGroupedValues(
+            rootNodeId, null, nodeIds, null, null, (long) page * size, size);
+        return PageResponse.of(rows, page, size, total);
     }
 
     private FolderEntity findFolder(long folderId) {

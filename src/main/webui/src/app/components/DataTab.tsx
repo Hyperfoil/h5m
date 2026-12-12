@@ -7,6 +7,7 @@ import {
   Dropdown,
   ErrorBoundary,
   InlineLoading,
+  Pagination,
   SkeletonText,
   Stack,
   Table,
@@ -18,7 +19,7 @@ import {
 } from '@carbon/react';
 import { getViewDataOptions, getViewsOptions } from '@client/@tanstack/react-query.gen.ts';
 import { useFolderPermission } from '@app/context/usePermission.tsx';
-import { useQuery } from '@tanstack/react-query';
+import { keepPreviousData, useQuery } from '@tanstack/react-query';
 import { Suspense, useMemo, useState } from 'react';
 
 // Name of the system-managed default view. Mirrors ReservedNamespace.DEFAULT_VIEW_NAME on the backend.
@@ -39,15 +40,22 @@ const ViewDataTable = ({
   view: View;
 }) => {
   const viewId = view.id;
-  const { data: rows, isLoading, isError } = useQuery(
-    getViewDataOptions({
+  // Carbon Pagination is 1-based, the API is 0-based
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
+  const { data, isLoading, isError } = useQuery({
+    ...getViewDataOptions({
       path: { folderId, viewId: viewId! },
+      query: { page: page - 1, size: pageSize },
     }),
-  );
+    placeholderData: keepPreviousData,
+  });
 
   if (isLoading) return <SkeletonText paragraph={true} lineCount={5} />;
   if (isError) return <InlineLoading status="error" description="Failed to load view data" />;
-  if (!rows || rows.length === 0) return <p>No data available</p>;
+  const rows = data?.items;
+  const total = data?.total ?? 0;
+  if (!rows || (rows.length === 0 && total === 0)) return <p>No data available</p>;
 
   const columns = (view.components ?? [])
     .sort((a: ViewComponent, b: ViewComponent) => (a.headerOrder ?? 0) - (b.headerOrder ?? 0))
@@ -62,30 +70,43 @@ const ViewDataTable = ({
   }));
 
   return (
-    <DataTable rows={tableRows} headers={columns}>
-      {({ rows: dataRows, headers, getTableProps, getHeaderProps, getRowProps }) => (
-        <Table {...getTableProps()}>
-          <TableHead>
-            <TableRow>
-              {headers.map((header) => (
-                <TableHeader {...getHeaderProps({ header })}>
-                  {header.header}
-                </TableHeader>
-              ))}
-            </TableRow>
-          </TableHead>
-          <TableBody>
-            {dataRows.map((row) => (
-              <TableRow {...getRowProps({ row })}>
-                {row.cells.map((cell) => (
-                  <TableCell key={cell.id}>{cell.value}</TableCell>
+    <Stack gap={3}>
+      <DataTable rows={tableRows} headers={columns}>
+        {({ rows: dataRows, headers, getTableProps, getHeaderProps, getRowProps }) => (
+          <Table {...getTableProps()}>
+            <TableHead>
+              <TableRow>
+                {headers.map((header) => (
+                  <TableHeader {...getHeaderProps({ header })}>
+                    {header.header}
+                  </TableHeader>
                 ))}
               </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      )}
-    </DataTable>
+            </TableHead>
+            <TableBody>
+              {dataRows.map((row) => (
+                <TableRow {...getRowProps({ row })}>
+                  {row.cells.map((cell) => (
+                    <TableCell key={cell.id}>{cell.value}</TableCell>
+                  ))}
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        )}
+      </DataTable>
+      <Pagination
+        totalItems={total}
+        pageSize={pageSize}
+        pageSizes={[10, 25, 50, 100]}
+        page={page}
+        onChange={({ page: newPage, pageSize: newPageSize }) => {
+          setPage(newPage);
+          setPageSize(newPageSize);
+        }}
+        size="sm"
+      />
+    </Stack>
   );
 };
 
