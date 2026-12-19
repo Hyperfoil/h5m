@@ -195,14 +195,7 @@ public class ProcessingService implements ProcessingServiceInterface {
         if (tracker == null) {
             return true;
         }
-        try {
-            tracker.getFuture().get(timeout, unit);
-            return true;
-        } catch (TimeoutException e) {
-            return false;
-        } catch (Exception e) {
-            return true;
-        }
+        return awaitTracker(tracker, timeout, unit);
     }
 
     @Override
@@ -211,8 +204,25 @@ public class ProcessingService implements ProcessingServiceInterface {
         if (tracker == null) {
             return true;
         }
+        return awaitTracker(tracker, timeout, unit);
+    }
+
+    /**
+     * Waits for processing to finish AND for the asynchronous cleanup
+     * transaction (completing the ProcessingEntity and nullifying ephemeral
+     * data) to commit. Without the second wait, callers resume while cleanup
+     * still writes, which races into SQLITE_BUSY_SNAPSHOT when the caller's
+     * next transaction starts with a read before writing.
+     */
+    private boolean awaitTracker(ActivityTracker tracker, long timeout, TimeUnit unit) {
+        long deadline = System.nanoTime() + unit.toNanos(timeout);
         try {
             tracker.getFuture().get(timeout, unit);
+            CompletableFuture<Void> cleanup = tracker.afterCleanup;
+            if (cleanup != null) {
+                long remaining = Math.max(0, deadline - System.nanoTime());
+                cleanup.get(remaining, TimeUnit.NANOSECONDS);
+            }
             return true;
         } catch (TimeoutException e) {
             return false;
