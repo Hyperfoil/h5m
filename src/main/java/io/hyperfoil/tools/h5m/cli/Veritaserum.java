@@ -4,10 +4,9 @@ import io.agroal.api.AgroalDataSource;
 import io.agroal.api.configuration.supplier.AgroalPropertiesReader;
 import io.hyperfoil.tools.h5m.api.*;
 import io.hyperfoil.tools.h5m.svc.*;
+import io.hyperfoil.tools.jjq.diff.JqDiff;
 import io.hyperfoil.tools.jjq.value.*;
 import io.hyperfoil.tools.yaup.Sets;
-import io.hyperfoil.tools.yaup.json.Json;
-import io.hyperfoil.tools.yaup.json.JsonComparison;
 import io.quarkus.logging.Log;
 import jakarta.inject.Inject;
 import org.aesh.command.Command;
@@ -489,23 +488,10 @@ public class Veritaserum implements Command<H5mCommandInvocation> {
         public String toString() {
             StringBuilder extra = new StringBuilder();
             if(horreumValue !=null && nodeValue!=null && ((horreumValue.toString().length()>=TEXT_LIMIT) || (nodeValue.toString().length()>=TEXT_LIMIT)) ){
-                Json horreumJson = horreumValue == null ? new Json() : Json.fromString(horreumValue.toString());
-                Json h5mJson = nodeValue == null ? new Json() : Json.fromString(nodeValue.toString());
-                JsonComparison comp = new JsonComparison();
-                if(horreumJson != null && h5mJson != null){
-                    comp.load("hrm", horreumJson);
-                    comp.load("h5m", h5mJson);
-                    comp.getDiffs().forEach(d -> {
-                        extra.append(d.getPath());
-                        d.forEach((k, v) -> {
-                            extra.append(System.lineSeparator());
-                            extra.append(k);
-                            extra.append(" : ");
-                            extra.append(v);
-
-                        });
-                        extra.append(System.lineSeparator());
-                    });
+                String report = JqDiff.render(horreumValue, nodeValue);
+                if (!report.isEmpty()) {
+                    extra.append(report.replaceAll("\n", System.lineSeparator()));
+                    extra.append(System.lineSeparator());
                 }
             }
             return type+" "+folderName+" runId="+runId+" datasetId="+datasetId+" "+horreumEntityType+"\n"

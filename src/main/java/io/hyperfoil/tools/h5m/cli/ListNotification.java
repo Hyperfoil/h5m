@@ -4,9 +4,8 @@ import io.hyperfoil.tools.h5m.api.Folder;
 import io.hyperfoil.tools.h5m.api.NotificationChannel;
 import io.hyperfoil.tools.h5m.api.svc.FolderServiceInterface;
 import io.hyperfoil.tools.h5m.api.svc.NotificationServiceInterface;
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import jakarta.inject.Inject;
-import jakarta.json.bind.Jsonb;
-import jakarta.json.bind.JsonbBuilder;
 
 import org.aesh.command.Command;
 import org.aesh.command.CommandDefinition;
@@ -18,7 +17,8 @@ import java.util.List;
 @CommandDefinition(name = "list", description = "List notification channels for a folder", generateHelp = true)
 public class ListNotification implements Command<H5mCommandInvocation>, FolderAware {
 
-    private static final Jsonb JSONB = JsonbBuilder.create();
+    @Inject
+    JqMapper jqMapper;
 
     @Option(name = "from", acceptNameWithoutDashes = true, description = "folder name",
             completer = FolderCompleter.class)
@@ -68,7 +68,7 @@ public class ListNotification implements Command<H5mCommandInvocation>, FolderAw
             String nameDisplay = channel.name() != null ? channel.name() : "-";
             String folderDisplay = channel.folderName() != null ? channel.folderName() : "?";
             String templateDisplay = channel.template() != null ? channel.template() : "(default)";
-            String configDisplay = channel.config() != null ? JSONB.toJson(channel.config()) : "-";
+            String configDisplay = channel.config() != null ? jqMapper.toJson(channel.config()) : "-";
             invocation.println(String.format("%-6d %-18s %-20s %-14s %-8s %-30s %s",
                 channel.id(), nameDisplay, folderDisplay, channel.method().label(), channel.enabled(), configDisplay, templateDisplay));
         }

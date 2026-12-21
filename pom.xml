@@ -61,7 +61,7 @@
         <lib.antlr>4.13.2</lib.antlr>
         <lib.jdbi>3.41.3</lib.jdbi>
         <lib.jhunter>0.1.0</lib.jhunter>
-        <lib.jjq>0.1.11</lib.jjq>
+        <lib.jjq>0.3.1-SNAPSHOT</lib.jjq>
         <lib.jmh>1.37</lib.jmh>
         <lib.mapstruct>1.6.3</lib.mapstruct>
         <lib.math3>3.6.1</lib.math3>
@@ -131,6 +131,11 @@
         <dependency>
             <groupId>io.hyperfoil.tools</groupId>
             <artifactId>jjq-jsonpath</artifactId>
+            <version>${lib.jjq}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.hyperfoil.tools</groupId>
+            <artifactId>jjq-quarkus</artifactId>
             <version>${lib.jjq}</version>
         </dependency>
         <dependency>
@@ -404,6 +409,11 @@
                             <groupId>org.mapstruct</groupId>
                             <artifactId>mapstruct-processor</artifactId>
                             <version>${lib.mapstruct}</version>
+                        </path>
+                        <path>
+                            <groupId>io.hyperfoil.tools</groupId>
+                            <artifactId>jjq-mapper-processor</artifactId>
+                            <version>${lib.jjq}</version>
                         </path>
                     </annotationProcessorPaths>
                 </configuration>

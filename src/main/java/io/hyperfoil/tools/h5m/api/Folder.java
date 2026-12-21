@@ -3,8 +3,10 @@ package io.hyperfoil.tools.h5m.api;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.Pattern;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 @Schema(description = "A folder containing uploaded data")
+@JqMapped
 public record Folder(
         @Schema(description = "Unique folder ID") Long id,
         @Schema(description = "Folder name") @NotEmpty

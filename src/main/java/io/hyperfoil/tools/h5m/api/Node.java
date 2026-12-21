@@ -7,8 +7,10 @@ import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 @Schema(description = "A transformation node in the DAG pipeline")
+@JqMapped
 public record Node(
         @Schema(description = "Unique node ID") Long id,
         @Schema(description = "Node name") @NotEmpty

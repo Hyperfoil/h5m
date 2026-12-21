@@ -13,9 +13,8 @@ import io.hyperfoil.tools.h5m.api.notification.SlackConfig;
 import io.hyperfoil.tools.h5m.api.notification.TokenSecret;
 import io.hyperfoil.tools.h5m.api.notification.WebhookConfig;
 import io.hyperfoil.tools.h5m.api.svc.NotificationServiceInterface;
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import jakarta.inject.Inject;
-import jakarta.json.bind.Jsonb;
-import jakarta.json.bind.JsonbBuilder;
 import jakarta.validation.Validator;
 
 import java.util.List;
@@ -35,7 +34,8 @@ public class AddNotification implements Command<H5mCommandInvocation>, FolderAwa
 
     private static final Prompt MASKED_PROMPT = new Prompt("", '*');
 
-    private static final Jsonb JSONB = JsonbBuilder.create();
+    @Inject
+    JqMapper jqMapper;
 
     @Argument(description = "notification method", required = true)
     NotificationMethod method;
@@ -124,7 +124,7 @@ public class AddNotification implements Command<H5mCommandInvocation>, FolderAwa
             // --data/--secret (raw JSON, including the 'type' discriminator) take precedence;
             // otherwise build the typed config/secret from method-specific options or interactive prompts.
             configObj = data != null && !data.isBlank()
-                    ? JSONB.fromJson(data, NotificationConfiguration.class)
+                    ? jqMapper.fromJson(data, NotificationConfiguration.class)
                     : switch (method) {
                         case WEBHOOK -> resolveWebhook(invocation);
                         case EMAIL -> resolveEmail(invocation);
@@ -132,7 +132,7 @@ public class AddNotification implements Command<H5mCommandInvocation>, FolderAwa
                         case GITHUB_ISSUE -> resolveGitHubIssue(invocation);
                     };
             secretObj = secret != null && !secret.isBlank()
-                    ? JSONB.fromJson(secret, NotificationSecret.class)
+                    ? jqMapper.fromJson(secret, NotificationSecret.class)
                     : resolveSecret();
         } catch (Exception e) {
             invocation.println("Invalid JSON: " + e.getMessage());

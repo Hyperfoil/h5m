@@ -11,8 +11,7 @@ import io.hyperfoil.tools.h5m.api.notification.TokenSecret;
 import io.hyperfoil.tools.h5m.api.notification.WebhookConfig;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
-import jakarta.json.bind.Jsonb;
-import jakarta.json.bind.JsonbBuilder;
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import jakarta.validation.Validator;
 import org.junit.jupiter.api.Test;
 
@@ -31,7 +30,8 @@ import static org.junit.jupiter.api.Assertions.*;
 @QuarkusTest
 public class NotificationValidationTest {
 
-    private static final Jsonb JSONB = JsonbBuilder.create();
+    @Inject
+    JqMapper jqMapper;
 
     @Inject
     Validator validator;
@@ -141,7 +141,7 @@ public class NotificationValidationTest {
     @Test
     public void config_round_trips_through_json() {
         NotificationConfiguration original = GitHubIssueConfig.of("myorg", "perf", "title", List.of("regression"));
-        assertEquals(original, config(JSONB.toJson(original)));
+        assertEquals(original, config(jqMapper.toJson(original)));
     }
 
     // === Discriminator dispatch: secret ===
@@ -181,10 +181,10 @@ public class NotificationValidationTest {
     }
 
     private NotificationConfiguration config(String json) {
-        return JSONB.fromJson(json, NotificationConfiguration.class);
+        return jqMapper.fromJson(json, NotificationConfiguration.class);
     }
 
     private NotificationSecret secret(String json) {
-        return JSONB.fromJson(json, NotificationSecret.class);
+        return jqMapper.fromJson(json, NotificationSecret.class);
     }
 }
