@@ -102,9 +102,11 @@ public class ProcessingService implements ProcessingServiceInterface {
                 entity.completed = true;
             }
         }
-        int nullified = valueService.nullifyEphemeralData(rootValueId);
-        if (nullified > 0) {
-            Log.debugf("Nullified data for %d ephemeral values (root value %d)", nullified, rootValueId);
+        if (error != null || !valueService.canSkipEphemeralNullification(rootValueId)) {
+            int nullified = valueService.nullifyEphemeralData(rootValueId);
+            if (nullified > 0) {
+                Log.debugf("Nullified data for %d ephemeral values (root value %d)", nullified, rootValueId);
+            }
         }
         int evicted = valueService.evictCompletedUploadCache(rootValueId);
         if (evicted > 0) {

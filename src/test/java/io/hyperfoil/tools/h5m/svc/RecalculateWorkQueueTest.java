@@ -820,6 +820,8 @@ public class RecalculateWorkQueueTest {
         ValueService.UploadContext ctx = valueService.getInFlightUpload(uploadId);
         assertNotNull(ctx);
         assertNotNull(ctx.nodeGraph, "UploadNodeGraph snapshot should be attached to UploadContext");
+        assertTrue(valueService.canSkipEphemeralNullification(uploadId),
+                "Unmodified active upload should be eligible to skip redundant nullifyEphemeralData");
 
         // Step 1: Execute ds — cascades all 4 independent siblings {a, b, c, d}
         Runnable todo = workService.getQueue().poll();
@@ -848,6 +850,8 @@ public class RecalculateWorkQueueTest {
         nodeService.update(managedChild);
         tm.commit();
         assertNull(ctx.nodeGraph, "Node update must invalidate in-flight UploadNodeGraph snapshots");
+        assertFalse(valueService.canSkipEphemeralNullification(uploadId),
+                "Mid-upload node update must force completeIngestion to run nullifyEphemeralData");
 
         // Step 4: Drain remaining wave via executeFromWorker() — upload completes cleanly with exact tracker balance
         while (!workService.getQueue().isEmpty()) {

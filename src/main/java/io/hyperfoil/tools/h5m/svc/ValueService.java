@@ -863,6 +863,7 @@ public class ValueService implements ValueServiceInterface {
         final Set<Long> ephemeralNodeIds;
         final Set<Long> evictableNodeIds;
         public volatile UploadNodeGraph nodeGraph;
+        volatile boolean ephemeralFlagsStale = false;
         final ConcurrentHashMap<Long, List<InFlightValue>> byNodeId = new ConcurrentHashMap<>();
         final ConcurrentHashMap<Long, InFlightValue> byValueId = new ConcurrentHashMap<>();
         final ConcurrentHashMap<Long, List<Long>> childrenByParentId = new ConcurrentHashMap<>();
@@ -999,6 +1000,7 @@ public class ValueService implements ValueServiceInterface {
 
         synchronized void invalidate() {
             invalidated = true;
+            ephemeralFlagsStale = true;
         }
     }
 
@@ -1166,7 +1168,19 @@ public class ValueService implements ValueServiceInterface {
     public void invalidateInFlightNodeGraphs() {
         for (UploadContext ctx : inFlightUploads.values()) {
             ctx.nodeGraph = null;
+            ctx.ephemeralFlagsStale = true;
         }
+    }
+
+    /**
+     * Returns true when every ephemeral value created for this in-flight upload was
+     * already persisted with {@code data = NULL} and no node graph or ephemeral-mode
+     * changes occurred mid-upload, allowing {@code completeIngestion()} to skip the
+     * redundant {@link #nullifyEphemeralData(long)} recursive CTE UPDATE.
+     */
+    public boolean canSkipEphemeralNullification(long rootValueId) {
+        UploadContext ctx = getActiveInFlightUpload(rootValueId);
+        return ctx != null && !ctx.ephemeralFlagsStale;
     }
 
     public void clearInFlightUploads() {
@@ -3709,7 +3723,7 @@ public class ValueService implements ValueServiceInterface {
      */
     @Transactional
     public int markAutoEphemeral(long groupId) {
-        return em.createNativeQuery("""
+        int updated = em.createNativeQuery("""
             UPDATE node SET ephemeral = 'DISCARD'
             WHERE group_id = :groupId
               AND ephemeral = 'AUTO'
@@ -3724,6 +3738,10 @@ public class ValueService implements ValueServiceInterface {
                         .replaceAll("ANALYSIS_NODES",NodeService.ANALYSIS_NODES))
             .setParameter("groupId", groupId)
             .executeUpdate();
+        if (updated > 0) {
+            invalidateInFlightNodeGraphs();
+        }
+        return updated;
     }
 
     /**
