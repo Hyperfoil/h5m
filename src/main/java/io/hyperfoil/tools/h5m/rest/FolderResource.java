@@ -155,7 +155,7 @@ public class FolderResource {
         }
 
         try {
-            return valueService.createRootValue(id, JqValues.parse(bytes));
+            return valueService.createRootValue(id, JqValues.parseDocument(bytes).toLazyJqValue());
         } catch (Exception e) {
             throw new BadRequestException("Invalid JSON: " + e.getMessage());
         }

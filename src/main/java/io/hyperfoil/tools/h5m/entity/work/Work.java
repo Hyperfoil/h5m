@@ -23,6 +23,10 @@ public class Work implements Runnable, Comparable<Work>{
 
     private Set<NodeEntity> activeNodes;
 
+    // Cached node ID when activeNodes has a single element (the common case),
+    // avoiding HashSet.iterator() allocations during WorkQueue dependsOn() scans.
+    private Long singleActiveNodeId;
+
     // Cached set of all transitive ancestor node IDs for activeNodes.
     // Populated by precomputeAncestors() while the Hibernate session is open,
     // then used by dependsOn() for O(1) lookups during WorkQueue sorting
@@ -54,11 +58,20 @@ public class Work implements Runnable, Comparable<Work>{
     public Work(Set<NodeEntity> activeNodes,List<NodeEntity> sourceNodes,List<Long> sourceValueIds){
         this();
         this.activeNodes = new HashSet<>(activeNodes); //so that it will be mutable
+        this.singleActiveNodeId = extractSingleActiveNodeId(this.activeNodes);
         if(activeNodes.stream().anyMatch(node -> node instanceof StdDevAnomaly || node instanceof EDivisive)){
             this.cumulative = true;
         }
         this.sourceValueIds = sourceValueIds == null ? Collections.emptyList() : new ArrayList<>(sourceValueIds);
         this.sourceNodes = sourceNodes == null ? Collections.emptyList() : new ArrayList<>(sourceNodes);
+    }
+
+    private static Long extractSingleActiveNodeId(Set<NodeEntity> nodes) {
+        if (nodes != null && nodes.size() == 1) {
+            NodeEntity only = nodes.iterator().next();
+            return only != null ? only.id : null;
+        }
+        return null;
     }
 
     public Set<NodeEntity> getActiveNodes() {
@@ -67,6 +80,7 @@ public class Work implements Runnable, Comparable<Work>{
 
     public void setActiveNodes(Set<NodeEntity> activeNodes) {
         this.activeNodes = activeNodes;
+        this.singleActiveNodeId = extractSingleActiveNodeId(activeNodes);
         this.ancestorNodeIds = null; // invalidate cache — new active nodes need fresh ancestors
         if(activeNodes.stream().anyMatch(node -> node instanceof StdDevAnomaly || node instanceof EDivisive)){
             this.cumulative = true;
@@ -84,6 +98,7 @@ public class Work implements Runnable, Comparable<Work>{
      */
     public void precomputeAncestors() {
         if (activeNodes == null || activeNodes.isEmpty()) return;
+        this.singleActiveNodeId = extractSingleActiveNodeId(activeNodes);
         ancestorNodeIds = new HashSet<>();
         Queue<NodeEntity> queue = new ArrayDeque<>();
         for (NodeEntity activeNode : activeNodes) {
@@ -110,36 +125,54 @@ public class Work implements Runnable, Comparable<Work>{
         if (this.activeNodes == null || this.activeNodes.isEmpty()) {
             return false;
         }
-        // Fast path: use pre-computed ancestor IDs if available
-        boolean hasNodeDependency = false;
-        if (ancestorNodeIds != null) {
-            for (NodeEntity otherNode : work.activeNodes) {
-                if (otherNode.id != null && ancestorNodeIds.contains(otherNode.id)) {
-                    hasNodeDependency = true;
-                    break;
-                }
+        // Check value-scope overlap first: with multiple concurrent uploads in flight,
+        // most WorkQueue pairs belong to different uploads and short-circuit here
+        // without iterating activeNodes or probing ancestorNodeIds.
+        if (!cumulative && !sourceValueIds.isEmpty()) {
+            int thisSize = sourceValueIds.size();
+            int otherSize = work.sourceValueIds.size();
+            if (otherSize == 0) {
+                return false;
             }
-        } else {
-            // Fallback: traverse the source graph (requires active Hibernate session)
-            for (NodeEntity thisNode : this.activeNodes) {
-                for (NodeEntity otherNode : work.activeNodes) {
-                    if (thisNode.dependsOn(otherNode)) {
-                        hasNodeDependency = true;
+            if (thisSize == 1 && otherSize == 1) {
+                if (!sourceValueIds.get(0).equals(work.sourceValueIds.get(0))) {
+                    return false;
+                }
+            } else {
+                boolean overlap = false;
+                for (int i = 0; i < thisSize; i++) {
+                    if (work.sourceValueIds.contains(sourceValueIds.get(i))) {
+                        overlap = true;
                         break;
                     }
                 }
-                if (hasNodeDependency) break;
+                if (!overlap) {
+                    return false;
+                }
             }
         }
-        if (!hasNodeDependency) {
+        // Fast path: use pre-computed ancestor IDs if available
+        if (ancestorNodeIds != null) {
+            if (ancestorNodeIds.isEmpty()) {
+                return false;
+            }
+            Long singleOtherId = work.singleActiveNodeId;
+            if (singleOtherId != null && work.activeNodes.size() == 1) {
+                return ancestorNodeIds.contains(singleOtherId);
+            }
+            for (NodeEntity otherNode : work.activeNodes) {
+                if (otherNode.id != null && ancestorNodeIds.contains(otherNode.id)) {
+                    return true;
+                }
+            }
             return false;
         }
-        if (cumulative || sourceValueIds.isEmpty()) {
-            return true;
-        }
-        for (int i = 0, size = sourceValueIds.size(); i < size; i++) {
-            if (work.sourceValueIds.contains(sourceValueIds.get(i))) {
-                return true;
+        // Fallback: traverse the source graph (requires active Hibernate session)
+        for (NodeEntity thisNode : this.activeNodes) {
+            for (NodeEntity otherNode : work.activeNodes) {
+                if (thisNode.dependsOn(otherNode)) {
+                    return true;
+                }
             }
         }
         return false;
