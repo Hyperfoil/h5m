@@ -8,14 +8,21 @@ import io.hyperfoil.tools.h5m.entity.ValueEntity;
 import io.hyperfoil.tools.h5m.entity.node.JqNode;
 import io.hyperfoil.tools.h5m.entity.work.Work;
 import io.hyperfoil.tools.h5m.queue.WorkQueue;
+import io.hyperfoil.tools.jjq.value.JqNumber;
+import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.quarkus.test.junit.QuarkusTest;
 import io.quarkus.test.junit.TestProfile;
 import jakarta.inject.Inject;
+import jakarta.persistence.EntityManager;
 import jakarta.transaction.*;
+import org.hibernate.SessionFactory;
+import org.hibernate.stat.Statistics;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -38,6 +45,9 @@ public class RecalculateWorkQueueTest {
     ValueService valueService;
     @Inject
     ProcessingService processingService;
+
+    @Inject
+    EntityManager em;
 
     private String printQueue(){
         return workService.getQueue().stream().toList().stream().map(Object::toString).collect(Collectors.joining("\n"));
@@ -527,5 +537,242 @@ public class RecalculateWorkQueueTest {
         Value value = values.getFirst();
         assertNotNull(value);
         assertEquals(JqValues.parse("4"),value.data());
+    }
+
+    @Test
+    public void inFlightUploadSkipsEphemeralDbWriteAndServesDescendantsWithoutSql() throws Exception {
+        String testName = StackWalker.getInstance()
+                .walk(s -> s.skip(0).findFirst())
+                .get()
+                .getMethodName();
+        tm.begin();
+        long folderId = folderService.create(testName).id();
+        FolderEntity folder = folderService.read(folderId);
+
+        NodeEntity a = new JqNode("a", ".a", folder.group.root);
+        a.group = folder.group;
+        a.persist();
+        NodeEntity b = new JqNode("b", ". + 10", a);
+        b.group = folder.group;
+        b.persist();
+        tm.commit();
+
+        long uploadId = valueService.createRootValue(folderId, JqValues.parse("{\"a\": 7}"));
+        assertNotNull(valueService.getInFlightUpload(uploadId), "UploadContext should be registered");
+
+        // Execute intermediate ephemeral node a
+        Runnable todo = workService.getQueue().poll();
+        assertInstanceOf(Work.class, todo);
+        workService.execute((Work) todo);
+
+        // 1) Raw DB row for ephemeral node a must already have data = NULL (never serialized to DB)
+        tm.begin();
+        List<?> rawData = em.createNativeQuery("SELECT data FROM value WHERE node_id = :nodeId")
+                .setParameter("nodeId", a.id)
+                .getResultList();
+        assertEquals(1, rawData.size());
+        assertNull(rawData.getFirst(), "Ephemeral intermediate value.data must be NULL in DB even mid-upload");
+        tm.commit();
+
+        // 2) Mid-upload read API still sees ephemeral data from in-memory store
+        List<Value> midValues = valueService.getNodeValues(a.id);
+        assertEquals(1, midValues.size());
+        assertEquals(JqValues.parse("7"), midValues.getFirst().data());
+        assertEquals(JqValues.parse("7"), valueService.getValueData(midValues.getFirst().id()));
+
+        // 3) Descendant lookups against the active upload execute ZERO SQL queries
+        Statistics stats = em.getEntityManagerFactory().unwrap(SessionFactory.class).getStatistics();
+        boolean prevStats = stats.isStatisticsEnabled();
+        stats.setStatisticsEnabled(true);
+        try {
+            tm.begin();
+            ValueEntity detachedRoot = valueService.createDetachedRootEntity(valueService.getInFlightUpload(uploadId));
+            NodeEntity managedA = em.find(NodeEntity.class, a.id);
+            NodeEntity managedB = em.find(NodeEntity.class, b.id);
+            stats.clear();
+
+            Map<Long, List<ValueEntity>> byNodes = valueService.getDescendantValuesByNodes(detachedRoot, List.of(managedA));
+            assertEquals(1, byNodes.get(a.id).size());
+            assertEquals(JqValues.parse("7"), byNodes.get(a.id).getFirst().data);
+
+            Map<String, ValueEntity> byPathB = valueService.getDescendantValueByPath(detachedRoot, managedB);
+            assertTrue(byPathB.isEmpty(), "Uncomputed node b must short-circuit to empty map");
+
+            assertTrue(valueService.hasDescendantValue(List.of(detachedRoot), managedA));
+            assertFalse(valueService.hasDescendantValue(List.of(detachedRoot), managedB));
+
+            Map<Long, Map<Long, List<ValueEntity>>> batchDesc =
+                    valueService.getDescendantsByParentAndNodes(List.of(detachedRoot), List.of(managedA));
+            assertEquals(1, batchDesc.get(uploadId).get(a.id).size());
+            assertEquals(JqValues.parse("7"), batchDesc.get(uploadId).get(a.id).getFirst().data);
+
+            assertEquals(0, stats.getPrepareStatementCount(),
+                    "In-flight upload descendant lookups must execute zero SQL statements");
+            tm.commit();
+        } finally {
+            stats.setStatisticsEnabled(prevStats);
+        }
+
+        // 4) Execute leaf node b: computes from a's in-memory ephemeral data and completes upload
+        todo = workService.getQueue().poll();
+        assertInstanceOf(Work.class, todo);
+        workService.execute((Work) todo);
+        assertEquals(0, workService.getQueue().size());
+
+        // 5) After completion, UploadContext and ephemeral data are cleared while leaf b is persisted
+        assertNull(valueService.getInFlightUpload(uploadId), "UploadContext must be cleared on completion");
+        assertNull(valueService.getNodeValues(a.id).getFirst().data(), "Ephemeral a.data must be null after completion");
+        List<Value> bValues = valueService.getNodeValues(b.id);
+        assertEquals(1, bValues.size());
+        assertEquals(JqValues.parse("17"), bValues.getFirst().data());
+    }
+
+    @Test
+    public void rdSeriesCacheServesSubsequentUploadsWithoutSqlAndInvalidatesOnMutation() throws Exception {
+        String testName = StackWalker.getInstance()
+                .walk(s -> s.skip(0).findFirst())
+                .get()
+                .getMethodName();
+        tm.begin();
+        long folderId = folderService.create(testName).id();
+        FolderEntity folder = folderService.read(folderId);
+
+        NodeEntity dataset = new JqNode("dataset", ".ds", folder.group.root);
+        dataset.group = folder.group;
+        dataset.persist();
+        NodeEntity rangeNode = new JqNode("metric", ".metric", dataset);
+        rangeNode.group = folder.group;
+        rangeNode.persist();
+        NodeEntity domainNode = new JqNode("ts", ".ts", dataset);
+        domainNode.group = folder.group;
+        domainNode.persist();
+        NodeEntity envNode = new JqNode("env", ".env", dataset);
+        envNode.group = folder.group;
+        envNode.persist();
+        io.hyperfoil.tools.h5m.entity.node.FingerprintNode fpNode =
+                new io.hyperfoil.tools.h5m.entity.node.FingerprintNode("fp", "", List.of(envNode));
+        fpNode.group = folder.group;
+        fpNode.persist();
+        io.hyperfoil.tools.h5m.entity.node.RelativeDifference rdNode =
+                new io.hyperfoil.tools.h5m.entity.node.RelativeDifference("rd", "");
+        rdNode.group = folder.group;
+        rdNode.setWindow(2);
+        rdNode.setMinPrevious(2);
+        rdNode.setThreshold(0.2);
+        rdNode.setNodes(fpNode, dataset, rangeNode, domainNode);
+        rdNode.persist();
+        tm.commit();
+
+        Runnable drainQueue = () -> {
+            while (!workService.getQueue().isEmpty()) {
+                Runnable todo = workService.getQueue().poll();
+                assertInstanceOf(Work.class, todo);
+                workService.execute((Work) todo);
+            }
+        };
+
+        // Upload 1: cold miss populates the RD series cache with ts=100
+        valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"ts\":100,\"metric\":10,\"env\":\"prod\"}}"));
+        drainQueue.run();
+
+        // Uploads 2, 3, and out-of-order upload 4 (ts=150) update the series cache incrementally on commit
+        valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"ts\":200,\"metric\":10,\"env\":\"prod\"}}"));
+        drainQueue.run();
+        valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"ts\":300,\"metric\":10,\"env\":\"prod\"}}"));
+        drainQueue.run();
+        valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"ts\":150,\"metric\":10,\"env\":\"prod\"}}"));
+        drainQueue.run();
+
+        // Verify cached lookup inside a Work scope executes ZERO SQL and returns all 4 domains in ascending order
+        JqValue fpProd = JqValues.parse("{\"" + envNode.id + "\":\"prod\"}");
+        Statistics stats = em.getEntityManagerFactory().unwrap(SessionFactory.class).getStatistics();
+        boolean prevStats = stats.isStatisticsEnabled();
+        stats.setStatisticsEnabled(true);
+        try {
+            tm.begin();
+            try {
+                stats.clear();
+                valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
+                try {
+                    io.hyperfoil.tools.yaup.HashedLists<JqValue, ValueService.GroupRangeValue> cached =
+                            valueService.getRangeValueForDistinctDomainValuesCached(
+                                    rangeNode.id, domainNode.id, JqNumber.of(300),
+                                    fpNode.id, fpProd, dataset.id, 10, 10);
+                    assertEquals(
+                            List.of(JqNumber.of(100), JqNumber.of(150), JqNumber.of(200), JqNumber.of(300)),
+                            new ArrayList<>(cached.keys()),
+                            "Cached series must reflect incremental + out-of-order commits in ascending domain order");
+                    assertEquals(0, stats.getPrepareStatementCount(),
+                            "Warm RD series cache hit must execute zero SQL statements");
+                } finally {
+                    valueService.endWorkSeriesScope();
+                }
+                tm.commit();
+            } catch (Throwable t) {
+                if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) {
+                    tm.rollback();
+                }
+                throw t;
+            }
+        } finally {
+            stats.setStatisticsEnabled(prevStats);
+        }
+
+        // Upload 5: huge regression spike (metric=500 at ts=400) must trigger RD detection via the warm series cache
+        valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"ts\":400,\"metric\":500,\"env\":\"prod\"}}"));
+        drainQueue.run();
+        List<Value> detections = valueService.getNodeValues(rdNode.id);
+        assertFalse(detections.isEmpty(), "Spike at ts=400 should trigger a RelativeDifference detection");
+
+        // Invalidation check 1: deleting a range value must invalidate the cached series
+        List<Value> rangeValues = valueService.getNodeValues(rangeNode.id);
+        Value ts100Range = rangeValues.stream()
+                .filter(v -> v.data() != null && v.data().longValue() == 500L)
+                .findFirst().orElseThrow();
+        tm.begin();
+        valueService.delete(valueService.byId(ts100Range.id()));
+        tm.commit();
+
+        tm.begin();
+        valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
+        try {
+            io.hyperfoil.tools.yaup.HashedLists<JqValue, ValueService.GroupRangeValue> afterDelete =
+                    valueService.getRangeValueForDistinctDomainValuesCached(
+                            rangeNode.id, domainNode.id, JqNumber.of(400),
+                            fpNode.id, fpProd, dataset.id, 10, 10);
+            assertEquals(
+                    List.of(JqNumber.of(100), JqNumber.of(150), JqNumber.of(200), JqNumber.of(300)),
+                    new ArrayList<>(afterDelete.keys()),
+                    "Deleting a range value must evict stale entry from RD series cache");
+        } finally {
+            valueService.endWorkSeriesScope();
+        }
+        tm.commit();
+
+        // Invalidation check 2: recalculating rangeNode updates values and invalidates the series cache
+        tm.begin();
+        NodeEntity managedRange = nodeService.read(rangeNode.id);
+        managedRange.operation = ".metric * 2";
+        managedRange.persist();
+        tm.commit();
+
+        processingService.recalculateNode(rangeNode.id);
+        drainQueue.run();
+
+        tm.begin();
+        valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
+        try {
+            io.hyperfoil.tools.yaup.HashedLists<JqValue, ValueService.GroupRangeValue> afterRecalc =
+                    valueService.getRangeValueForDistinctDomainValuesCached(
+                            rangeNode.id, domainNode.id, JqNumber.of(400),
+                            fpNode.id, fpProd, dataset.id, 10, 10);
+            assertEquals(20L, afterRecalc.get(JqNumber.of(100)).getFirst().rangeValue().longValue(),
+                    "Recalculated range value (10 * 2 = 20) must be reflected after cache invalidation");
+            assertEquals(1000L, afterRecalc.get(JqNumber.of(400)).getFirst().rangeValue().longValue(),
+                    "Recalculated range value (500 * 2 = 1000) must be reflected after cache invalidation");
+        } finally {
+            valueService.endWorkSeriesScope();
+        }
+        tm.commit();
     }
 }

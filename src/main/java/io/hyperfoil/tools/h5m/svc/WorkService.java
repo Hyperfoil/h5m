@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.h5m.svc;
 
+import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.h5m.api.svc.WorkServiceInterface;
 import io.hyperfoil.tools.h5m.entity.FolderEntity;
@@ -30,6 +31,7 @@ import jakarta.transaction.TransactionManager;
 import io.hyperfoil.tools.h5m.provided.DatabaseEngine;
 import io.quarkus.logging.Log;
 import org.eclipse.microprofile.config.inject.ConfigProperty;
+import org.hibernate.Session;
 
 
 import java.time.Duration;
@@ -182,6 +184,103 @@ public class WorkService implements WorkServiceInterface {
     }
 
     /**
+     * Deduplicates works against the queue, pre-computes ancestor node IDs
+     * while the Hibernate session is open, increments trackers, and increments
+     * the queue's deferred counter. Must be followed by either
+     * {@link #enqueuePrepared(List)} (after commit) or
+     * {@link #rollbackPrepared(List)} (on failure/rollback).
+     */
+    List<Work> prepareWorks(List<Work> works) {
+        WorkQueue workQueue = workExecutor.getWorkQueue();
+        List<Work> newWorks = new ArrayList<>();
+        for (Work work : works) {
+            if (workQueue.hasWork(work) || newWorks.contains(work)) {
+                continue;
+            }
+            newWorks.add(work);
+        }
+        if (newWorks.isEmpty()) {
+            return List.of();
+        }
+        List<Work> toQueue = List.copyOf(newWorks);
+        for (Work work : toQueue) {
+            // Pre-compute ancestor node IDs while the Hibernate session is
+            // open. WorkQueue.sort() → dependsOn() runs in afterCompletion
+            // (outside the session) and needs these for O(1) dependency checks.
+            work.precomputeAncestors();
+            // Increment trackers for each work item (before afterCompletion decrement)
+            processingService.incrementTrackers(work);
+        }
+        workQueue.incrementDeferred(toQueue.size());
+        return toQueue;
+    }
+
+    /**
+     * Enqueues work items previously prepared via {@link #prepareWorks(List)}
+     * and decrements the deferred counter. Call strictly after the producing
+     * transaction has committed (including Hibernate's afterCompletion 2LC updates).
+     */
+    void enqueuePrepared(List<Work> toQueue) {
+        if (toQueue.isEmpty()) {
+            return;
+        }
+        WorkQueue workQueue = workExecutor.getWorkQueue();
+        Log.debugf("enqueuePrepared: queueing %d Work items", toQueue.size());
+        Collection<Work> accepted = workQueue.addWorks(toQueue);
+        // Decrement trackers for rejected duplicates — they were
+        // counted in the increment but will never be executed
+        for (Work work : toQueue) {
+            if (!accepted.contains(work)) {
+                processingService.decrementTrackers(work);
+            }
+        }
+        workQueue.decrementDeferred(toQueue.size());
+    }
+
+    /**
+     * Undoes tracker and deferred increments for work items prepared via
+     * {@link #prepareWorks(List)} when the transaction fails or rolls back.
+     */
+    void rollbackPrepared(List<Work> toQueue) {
+        if (toQueue.isEmpty()) {
+            return;
+        }
+        WorkQueue workQueue = workExecutor.getWorkQueue();
+        for (Work work : toQueue) {
+            processingService.decrementTrackers(work);
+        }
+        workQueue.decrementDeferred(toQueue.size());
+    }
+
+    /**
+     * Enqueues work items whose ancestor node IDs were already pre-computed
+     * inside a committed transaction, without touching any Hibernate session.
+     */
+    void enqueuePrecomputed(List<Work> works) {
+        WorkQueue workQueue = workExecutor.getWorkQueue();
+        List<Work> newWorks = new ArrayList<>();
+        for (Work work : works) {
+            if (workQueue.hasWork(work) || newWorks.contains(work)) {
+                continue;
+            }
+            newWorks.add(work);
+        }
+        if (newWorks.isEmpty()) {
+            return;
+        }
+        List<Work> toQueue = List.copyOf(newWorks);
+        for (Work work : toQueue) {
+            processingService.incrementTrackers(work);
+        }
+        Collection<Work> accepted = workQueue.addWorks(toQueue);
+        for (Work work : toQueue) {
+            if (!accepted.contains(work)) {
+                processingService.decrementTrackers(work);
+            }
+        }
+    }
+
+    /**
      * Creates work items and queues them for execution.
      * Work items are NOT persisted to the DB — they exist only in memory.
      * Queue insertion is deferred until the current transaction commits
@@ -189,26 +288,8 @@ public class WorkService implements WorkServiceInterface {
      */
     @Transactional
     public void create(List<Work> works) {
-        WorkQueue workQueue = workExecutor.getWorkQueue();
-        List<Work> newWorks = new ArrayList<>();
-        for (Work work : works) {
-            if (workQueue.hasWork(work)) {
-                continue;
-            }
-            newWorks.add(work);
-        }
-
-        if (!newWorks.isEmpty()) {
-            List<Work> toQueue = List.copyOf(newWorks);
-            for (Work work : toQueue) {
-                // Pre-compute ancestor node IDs while the Hibernate session is
-                // open. WorkQueue.sort() → dependsOn() runs in afterCompletion
-                // (outside the session) and needs these for O(1) dependency checks.
-                work.precomputeAncestors();
-                // Increment trackers for each work item (before afterCompletion decrement)
-                processingService.incrementTrackers(work);
-            }
-            workQueue.incrementDeferred(toQueue.size());
+        List<Work> toQueue = prepareWorks(works);
+        if (!toQueue.isEmpty()) {
             try {
                 tm.getTransaction().registerSynchronization(new Synchronization() {
                     @Override
@@ -218,31 +299,17 @@ public class WorkService implements WorkServiceInterface {
                     public void afterCompletion(int status) {
                         if (status == Status.STATUS_COMMITTED) {
                             Log.debugf("afterCompletion: queueing %d Work items", toQueue.size());
-                            Collection<Work> accepted = workQueue.addWorks(toQueue);
-                            // Decrement trackers for rejected duplicates — they were
-                            // counted in the increment but will never be executed
-                            for (Work work : toQueue) {
-                                if (!accepted.contains(work)) {
-                                    processingService.decrementTrackers(work);
-                                }
-                            }
+                            enqueuePrepared(toQueue);
                         } else {
                             Log.warnf("Transaction rolled back (status=%d), %d Work items not queued",
                                     status, toQueue.size());
                             // Decrement trackers for rolled-back work
-                            for (Work work : toQueue) {
-                                processingService.decrementTrackers(work);
-                            }
+                            rollbackPrepared(toQueue);
                         }
-                        workQueue.decrementDeferred(toQueue.size());
                     }
                 });
             } catch (Exception e) {
-                workQueue.decrementDeferred(toQueue.size());
-                // Undo tracker increments
-                for (Work work : toQueue) {
-                    processingService.decrementTrackers(work);
-                }
+                rollbackPrepared(toQueue);
                 throw new IllegalStateException(
                         "Failed to register transaction synchronization; refusing to queue before commit", e);
             }
@@ -262,78 +329,185 @@ public class WorkService implements WorkServiceInterface {
         return workExecutor.awaitTermination(timeout, unit);
     }
 
-    @Transactional
+    private record UpdatedInFlightValue(long valueId, JqValue data, boolean ephemeral) {}
+
+    private static final class CommittedUploadDelta {
+        ValueService.UploadContext uploadCtx;
+        final List<ValueService.InFlightValue> newValues = new ArrayList<>();
+        final List<UpdatedInFlightValue> updatedValues = new ArrayList<>();
+        final List<Long> deletedValueIds = new ArrayList<>();
+        final Set<Long> invalidatedSeriesNodeIds = new HashSet<>();
+        boolean invalidated = false;
+
+        boolean hasChanges() {
+            return !newValues.isEmpty() || !updatedValues.isEmpty()
+                    || !deletedValueIds.isEmpty() || !invalidatedSeriesNodeIds.isEmpty() || invalidated;
+        }
+    }
+
     public void execute(Work w){
         WorkQueue workQueue = workExecutor.getWorkQueue();
-        boolean decrementDeferred = false;
+        boolean requeued = false;
+        boolean cascadeHandled = false;
+        List<Work> cascadeToQueue = new ArrayList<>();
+        CommittedUploadDelta delta = new CommittedUploadDelta();
         try {
-            // Batch-load source values with sources eagerly fetched in a single
-            // query. The 2LC does not cache @Basic(LAZY) properties for entities
-            // with associations (HHH-20773), so em.find() cache hits still
-            // trigger a DB round-trip for the lazy data field. This JPQL query
-            // eagerly fetches the sources collection via LEFT JOIN FETCH.
-            // Note: Entity Graph (fetchgraph/loadgraph) was tested but causes
-            // a 3x regression despite generating identical SQL — the overhead
-            // is in Hibernate's entity initialization, not in query generation.
-            List<ValueEntity> sourceValues;
-            List<Long> sourceIds = w.getSourceValueIds();
-            if (sourceIds == null || sourceIds.isEmpty()) {
-                sourceValues = List.of();
-            } else {
-                sourceValues = em.createQuery(
-                        "SELECT v FROM value v LEFT JOIN FETCH v.sources WHERE v.id IN :ids",
-                        ValueEntity.class)
-                    .setParameter("ids", sourceIds)
-                    .getResultList();
+            // Run DB work in a dedicated transaction so that cascade enqueueing,
+            // workQueue.decrement(), and tracker completion (which triggers
+            // ephemeral cleanup + selective 2LC eviction) execute strictly AFTER
+            // the transaction commits and Hibernate's own afterCompletion has
+            // finished updating the 2LC. Registering JTA synchronizations inside
+            // @Transactional runs in Narayana's LIFO afterCompletion order, i.e.,
+            // BEFORE Hibernate's EntityInsertAction.doAfterTransactionCompletion().
+            long workStartCommitCounter = valueService.currentSeriesCommitCounter();
+            valueService.beginWorkSeriesScope(workStartCommitCounter);
+            try {
+                QuarkusTransaction.requiringNew().call(() -> {
+                    executeInTransaction(w, cascadeToQueue, delta);
+                    return null;
+                });
+            } finally {
+                valueService.endWorkSeriesScope();
             }
-
-            // Reload active nodes in this transaction's persistence context —
-            // calculateValues() accesses node.sources which is lazy
-            Set<NodeEntity> activeNodes = new HashSet<>();
-            for (NodeEntity an : w.getActiveNodes()) {
-                NodeEntity managed = em.find(NodeEntity.class, an.id);
-                if (managed != null) {
-                    activeNodes.add(managed);
+            // Publish newly committed values / ephemeral data into the in-flight upload
+            // index and update/invalidate the RD series cache strictly AFTER commit
+            // and BEFORE enqueueing cascade work.
+            if (delta.hasChanges()) {
+                if (!delta.newValues.isEmpty()) {
+                    valueService.recordInFlightValues(delta.uploadCtx, delta.newValues);
+                    valueService.onUploadValuesCommitted(delta.uploadCtx, delta.newValues);
+                }
+                for (UpdatedInFlightValue upd : delta.updatedValues) {
+                    valueService.updateInFlightValueData(delta.uploadCtx, upd.valueId(), upd.data(), upd.ephemeral());
+                }
+                for (Long delId : delta.deletedValueIds) {
+                    valueService.removeInFlightEphemeralData(delId);
+                }
+                if (delta.invalidated) {
+                    valueService.invalidateInFlightUpload(delta.uploadCtx);
+                }
+                if (!delta.invalidatedSeriesNodeIds.isEmpty()) {
+                    valueService.invalidateSeriesForNodes(delta.invalidatedSeriesNodeIds);
                 }
             }
-            if(activeNodes.isEmpty() || sourceValues.isEmpty()){
-                // Nothing to process — still need to decrement trackers
+            if (!cascadeToQueue.isEmpty()) {
+                enqueuePrepared(cascadeToQueue);
+                cascadeHandled = true;
+            }
+        } catch (Exception e) {
+            if (!cascadeHandled && !cascadeToQueue.isEmpty()) {
+                rollbackPrepared(cascadeToQueue);
+                cascadeHandled = true;
+            }
+            Log.debugf(e, "WorkRunner caught: %s\n work=%s", e.getMessage(), w);
+            w.incrementRetryCount();
+            if(db.isSQLite() && w.getRetryCount() < RETRY_LIMIT){
+                backoffSleep(w.getRetryCount());
+                workQueue.add(w);
+                // Skip decrement in finally — work is re-queued and will be
+                // decremented when the retry completes
+                requeued = true;
+            } else {
+                // Fail trackers so CompletableFutures complete exceptionally
+                processingService.failTrackers(w, e);
+            }
+        } finally {
+            if (!cascadeHandled && !cascadeToQueue.isEmpty()) {
+                rollbackPrepared(cascadeToQueue);
+            }
+            if(!requeued && w.getActiveNodes() != null && !w.getActiveNodes().isEmpty()){
+                workQueue.decrement(w);
                 processingService.decrementTrackers(w);
-                return;
+                w.releaseReferences();
             }
+        }
+    }
 
-            //looping over values works for Jq / Js nodes but what about cross test comparison
-            //calculateValue should probably accept all sourceValues and leave it to the node function to decide
-            List<ValueEntity> calculated = new ArrayList<>();
-            for(NodeEntity node : activeNodes){
-                List<ValueEntity> thisIteration = nodeService.calculateValues(node, sourceValues);
-                calculated.addAll(thisIteration);
+    private void executeInTransaction(Work w, List<Work> cascadeToQueue, CommittedUploadDelta delta) throws Exception {
+        // Batch-load source values via findMultiple() to hit the Hibernate 2LC.
+        // Previously used a JPQL LEFT JOIN FETCH workaround for Hibernate 7's
+        // HHH-20773 (2LC not caching @Basic(LAZY) data on entities with associations),
+        // which bypassed 2LC on read and overwrote cached entries with UNFETCHED_PROPERTY.
+        // Hibernate 8 fixes HHH-20773, so findMultiple() serves both ValueEntity (including
+        // lazy data) and its READ_ONLY-cached sources collection directly from 2LC.
+        // Note: Entity Graph (fetchgraph/loadgraph) was tested but causes
+        // a 3x regression despite generating identical SQL — the overhead
+        // is in Hibernate's entity initialization, not in query generation.
+        List<ValueEntity> sourceValues;
+        List<Long> sourceIds = w.getSourceValueIds();
+        ValueService.UploadContext uploadCtx = (sourceIds != null && sourceIds.size() == 1)
+                ? valueService.getInFlightUpload(sourceIds.getFirst())
+                : null;
+        delta.uploadCtx = uploadCtx;
+        if (sourceIds == null || sourceIds.isEmpty()) {
+            sourceValues = List.of();
+        } else if (uploadCtx != null) {
+            // Use a detached lightweight root snapshot instead of attaching a managed
+            // ValueEntity graph into this Session (avoids cascadeOnFlush traversal).
+            sourceValues = List.of(valueService.createDetachedRootEntity(uploadCtx));
+        } else {
+            sourceValues = em.unwrap(Session.class)
+                    .findMultiple(ValueEntity.class, sourceIds)
+                    .stream()
+                    .filter(Objects::nonNull)
+                    .toList();
+        }
+
+        // Reload active nodes in this transaction's persistence context —
+        // calculateValues() accesses node.sources which is lazy
+        Set<NodeEntity> activeNodes = new HashSet<>();
+        for (NodeEntity an : w.getActiveNodes()) {
+            NodeEntity managed = em.find(NodeEntity.class, an.id);
+            if (managed != null) {
+                activeNodes.add(managed);
             }
-            if (calculated.isEmpty()) {
-                // Node produced no values (e.g., JQ expression didn't match the data).
-                // Skip the dedup loop and cascade — no DB queries needed.
-                return;
+        }
+        if(activeNodes.isEmpty() || sourceValues.isEmpty()){
+            // Nothing to process — still need to decrement trackers if finally won't
+            if (w.getActiveNodes() == null || w.getActiveNodes().isEmpty()) {
+                processingService.decrementTrackers(w);
             }
-            List<ValueEntity> newOrUpdated = new ArrayList<>();
-            List<ValueEntity> toPersist = new ArrayList<>();
-            for(ValueEntity v : sourceValues) {
-                for(NodeEntity activeNode : activeNodes){
-                    Map<String, ValueEntity> descendants = valueService.getDescendantValueByPath(v, activeNode);
-                    if(descendants.isEmpty()){
-                        toPersist.addAll(calculated);
-                    }else {
-                        for (Iterator<ValueEntity> iter = calculated.iterator(); iter.hasNext(); ) {
-                            ValueEntity newValue = iter.next();
-                            String path = newValue.getPath();
-                            if (descendants.containsKey(path)) {
-                                ValueEntity existingValue = descendants.get(path);
-                                if (existingValue.getId().equals(newValue.getId())) {
-                                    //if it's the same value we don't have to work with it
-                                } else if (newValue.data.equals(existingValue.data)) {
-                                    if (newValue.id != null) {
-                                        valueService.delete(newValue);
-                                    }
-                                    iter.remove();
+            return;
+        }
+
+        //looping over values works for Jq / Js nodes but what about cross test comparison
+        //calculateValue should probably accept all sourceValues and leave it to the node function to decide
+        List<ValueEntity> calculated = new ArrayList<>();
+        for(NodeEntity node : activeNodes){
+            List<ValueEntity> thisIteration = nodeService.calculateValues(node, sourceValues);
+            calculated.addAll(thisIteration);
+        }
+        if (calculated.isEmpty()) {
+            // Node produced no values (e.g., JQ expression didn't match the data).
+            // Skip the dedup loop and cascade — no DB queries needed.
+            return;
+        }
+        List<ValueEntity> newOrUpdated = new ArrayList<>();
+        List<ValueEntity> toPersist = new ArrayList<>();
+        for(ValueEntity v : sourceValues) {
+            for(NodeEntity activeNode : activeNodes){
+                Map<String, ValueEntity> descendants = valueService.getDescendantValueByPath(v, activeNode);
+                if(descendants.isEmpty()){
+                    toPersist.addAll(calculated);
+                }else {
+                    for (Iterator<ValueEntity> iter = calculated.iterator(); iter.hasNext(); ) {
+                        ValueEntity newValue = iter.next();
+                        String path = valueService.computePath(uploadCtx, newValue);
+                        if (descendants.containsKey(path)) {
+                            ValueEntity existingValue = descendants.get(path);
+                            JqValue existingData = valueService.resolveData(existingValue);
+                            if (existingValue.getId().equals(newValue.getId())) {
+                                //if it's the same value we don't have to work with it
+                            } else if (Objects.equals(newValue.data, existingData)) {
+                                if (newValue.id != null) {
+                                    valueService.delete(newValue);
+                                }
+                                iter.remove();
+                            } else {
+                                boolean isEphemeral = uploadCtx != null && uploadCtx.isEphemeralNode(existingValue.node.id);
+                                if (isEphemeral) {
+                                    // Keep ephemeral data in-memory only (DB column stays NULL)
+                                    delta.updatedValues.add(new UpdatedInFlightValue(existingValue.getId(), newValue.data, true));
                                 } else {
                                     //update the existing value's data via native SQL
                                     //(@Immutable entities can't be updated through Hibernate)
@@ -343,110 +517,133 @@ public class WorkService implements WorkServiceInterface {
                                             .executeUpdate();
                                     // Evict from 2LC since cached value is now stale
                                     em.getEntityManagerFactory().getCache().evict(ValueEntity.class, existingValue.getId());
-                                    newOrUpdated.add(existingValue);
+                                    if (uploadCtx != null) {
+                                        delta.updatedValues.add(new UpdatedInFlightValue(existingValue.getId(), newValue.data, false));
+                                    }
                                 }
-                                descendants.remove(path);//remove it so we know what is left over
-                            } else {
-                                toPersist.add(newValue);
+                                if (existingValue.node != null && existingValue.node.getId() != null) {
+                                    delta.invalidatedSeriesNodeIds.add(existingValue.node.getId());
+                                }
+                                newOrUpdated.add(existingValue);
                             }
+                            descendants.remove(path);//remove it so we know what is left over
+                        } else {
+                            toPersist.add(newValue);
                         }
                     }
-                    if(!descendants.isEmpty()){//values that need to be deleted
-                        descendants.values().forEach(valueService::delete);
+                }
+                if(!descendants.isEmpty()){//values that need to be deleted
+                    for (ValueEntity toDelete : descendants.values()) {
+                        if (toDelete.node != null && toDelete.node.getId() != null) {
+                            delta.invalidatedSeriesNodeIds.add(toDelete.node.getId());
+                        }
+                        valueService.delete(toDelete);
+                        delta.deletedValueIds.add(toDelete.id);
+                    }
+                    if (uploadCtx != null) {
+                        delta.invalidated = true;
                     }
                 }
-            }
-            if (!toPersist.isEmpty()) {
-                valueService.createAll(toPersist);
-            }
-            newOrUpdated.addAll(calculated);
-            if(!newOrUpdated.isEmpty()){
-                Set<NodeEntity> createdValues = newOrUpdated.stream().map(v->v.node).collect(Collectors.toSet());
-                for(NodeEntity node : createdValues){
-                    if(node.isDetection()){
-                        // Build enriched Change records from the detection values
-                        // already in memory — no additional DB lookups needed
-                        List<Change> changes = newOrUpdated.stream()
-                                .filter(v -> v.node.equals(node))
-                                .map(v -> new Change(
-                                        v.getId(),
-                                        node.getId(),
-                                        node.name,
-                                        node.type(),
-                                        v.data,
-                                        v.data != null ? v.data.getField("fingerprint") : null
-                                ))
-                                .toList();
-                        FolderEntity folder = sourceValues.stream()
-                                .map(v -> v.folder)
-                                .filter(Objects::nonNull)
-                                .findFirst()
-                                .orElse(null);
-                        long folderId = folder != null ? folder.id : -1L;
-                        String folderName = folder != null ? folder.name : "unknown";
-                        // Derive rootValueId from sourceValueIds — for upload work,
-                        // the first ID is the root value (upload ID)
-                        long rootValueId = w.getSourceValueIds().isEmpty() ? -1L : w.getSourceValueIds().getFirst();
-                        changeEvent.fire(new ChangeEvent(folderId, folderName, changes, w.isDispatch(), rootValueId));
-                    }
-                    // Cascade work inherits source value IDs and dispatch flag, so
-                    // tracker association is derived automatically via findTrackers()
-                    if(w.isCascade()) {
-                        List<Long> sourceValueIds = sourceValues.stream().map(ValueEntity::getId).toList();
-                        List<Work> cascadeWork = nodeService.getDependentNodes(node).stream()
-                                .map(n -> {
-                                    Work cascaded = new Work(n, n.sources, sourceValueIds);
-                                    cascaded.setDispatch(w.isDispatch());
-                                    return cascaded;
-                                })
-                                .toList();
-
-                        create(cascadeWork);
-                    }
-                }
-            }
-
-            // Release entities from the persistence context to prevent memory
-            // accumulation during bulk imports.  All new/updated values have
-            // already been flushed to the DB, cascade Work items carry entity
-            // IDs and will reload via em.find() in their own transactions, and
-            // the change-detected events have already been fired.
-            em.flush();
-            em.clear();
-
-            // Defer decrement until after this transaction commits so that
-            // isIdle() cannot return true while the DB commit is still in flight.
-            if(w.getActiveNodes() != null && !w.getActiveNodes().isEmpty()){
-                decrementDeferred = true;
-                tm.getTransaction().registerSynchronization(new Synchronization() {
-                    @Override public void beforeCompletion() {}
-                    @Override public void afterCompletion(int status) {
-                        workQueue.decrement(w);
-                        processingService.decrementTrackers(w);
-                        w.releaseReferences();
-                    }
-                });
-            }
-        }catch( Exception e){
-            Log.debugf(e, "WorkRunner caught: %s\n work=%s", e.getMessage(), w);
-            w.incrementRetryCount();
-            if(db.isSQLite() && w.getRetryCount() < RETRY_LIMIT){
-                backoffSleep(w.getRetryCount());
-                workQueue.add(w);
-                // Skip decrement in finally — work is re-queued and will be
-                // decremented when the retry completes
-                decrementDeferred = true;
-            } else {
-                // Fail trackers so CompletableFutures complete exceptionally
-                processingService.failTrackers(w, e);
-            }
-        } finally {
-            if(!decrementDeferred && w.getActiveNodes() != null && !w.getActiveNodes().isEmpty()){
-                workQueue.decrement(w);
-                processingService.decrementTrackers(w);
-                w.releaseReferences();
             }
         }
+        if (!toPersist.isEmpty()) {
+            if (uploadCtx != null) {
+                int count = toPersist.size();
+                JqValue[] realData = new JqValue[count];
+                long[][] srcIdsArr = new long[count][];
+                long[] nodeIdsArr = new long[count];
+                boolean[] ephArr = new boolean[count];
+                for (int i = 0; i < count; i++) {
+                    ValueEntity v = toPersist.get(i);
+                    realData[i] = v.data;
+                    nodeIdsArr[i] = v.node.getId();
+                    boolean isEph = uploadCtx.isEphemeralNode(nodeIdsArr[i]);
+                    ephArr[i] = isEph;
+                    if (v.sources != null && !v.sources.isEmpty()) {
+                        long[] sIds = new long[v.sources.size()];
+                        for (int j = 0; j < sIds.length; j++) {
+                            sIds[j] = v.sources.get(j).getId();
+                        }
+                        srcIdsArr[i] = sIds;
+                    } else {
+                        srcIdsArr[i] = new long[0];
+                    }
+                    if (isEph) {
+                        // Persist ephemeral intermediate row with data = NULL (preserving
+                        // id, node_id, idx, and value_edge); realData stays in UploadContext
+                        // + inFlightEphemeralData until completeIngestion() clears it.
+                        v.data = null;
+                    }
+                }
+                valueService.createAllForWork(toPersist);
+                for (int i = 0; i < count; i++) {
+                    ValueEntity v = toPersist.get(i);
+                    delta.newValues.add(new ValueService.InFlightValue(
+                            v.id, v.idx, nodeIdsArr[i], realData[i], srcIdsArr[i], ephArr[i]));
+                }
+            } else {
+                for (ValueEntity v : toPersist) {
+                    if (v.node != null && v.node.getId() != null) {
+                        delta.invalidatedSeriesNodeIds.add(v.node.getId());
+                    }
+                }
+                valueService.createAllForWork(toPersist);
+            }
+        }
+        newOrUpdated.addAll(calculated);
+        if(!newOrUpdated.isEmpty()){
+            Set<NodeEntity> createdValues = newOrUpdated.stream().map(v->v.node).collect(Collectors.toSet());
+            List<Work> allCascadeWork = w.isCascade() ? new ArrayList<>() : List.of();
+            for(NodeEntity node : createdValues){
+                if(node.isDetection()){
+                    // Build enriched Change records from the detection values
+                    // already in memory — no additional DB lookups needed
+                    List<Change> changes = newOrUpdated.stream()
+                            .filter(v -> v.node.equals(node))
+                            .map(v -> new Change(
+                                    v.getId(),
+                                    node.getId(),
+                                    node.name,
+                                    node.type(),
+                                    v.data,
+                                    v.data != null ? v.data.getField("fingerprint") : null
+                            ))
+                            .toList();
+                    FolderEntity folder = sourceValues.stream()
+                            .map(v -> v.folder)
+                            .filter(Objects::nonNull)
+                            .findFirst()
+                            .orElse(null);
+                    long folderId = folder != null ? folder.id : -1L;
+                    String folderName = folder != null ? folder.name : "unknown";
+                    // Derive rootValueId from sourceValueIds — for upload work,
+                    // the first ID is the root value (upload ID)
+                    long rootValueId = w.getSourceValueIds().isEmpty() ? -1L : w.getSourceValueIds().getFirst();
+                    changeEvent.fire(new ChangeEvent(folderId, folderName, changes, w.isDispatch(), rootValueId));
+                }
+                // Cascade work inherits source value IDs and dispatch flag, so
+                // tracker association is derived automatically via findTrackers()
+                if(w.isCascade()) {
+                    List<Long> sourceValueIds = sourceValues.stream().map(ValueEntity::getId).toList();
+                    for (NodeEntity dependent : nodeService.getDependentNodes(node)) {
+                        Work cascaded = new Work(dependent, dependent.sources, sourceValueIds);
+                        cascaded.setDispatch(w.isDispatch());
+                        allCascadeWork.add(cascaded);
+                    }
+                }
+            }
+            if (!allCascadeWork.isEmpty()) {
+                cascadeToQueue.addAll(prepareWorks(allCascadeWork));
+            }
+        }
+
+        // Release entities from the persistence context to prevent memory
+        // accumulation during bulk imports.  All new/updated values have
+        // already been flushed to the DB, cascade Work items carry entity
+        // IDs and will reload via em.find() in their own transactions, and
+        // the change-detected events have already been fired.
+        em.flush();
+        em.clear();
     }
 
 }

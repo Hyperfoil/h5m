@@ -66,7 +66,7 @@ public class ValueEntity extends PanacheEntityBase {
             joinColumns = @JoinColumn(name = "child_id"),
             inverseJoinColumns = @JoinColumn(name = "parent_id"),
             uniqueConstraints = @UniqueConstraint(columnNames = {"child_id", "parent_id"}),
-            indexes = @Index(name = "idx_value_edge_parent", columnList = "parent_id")
+            indexes = @Index(name = "idx_value_edge_parent", columnList = "parent_id, child_id")
     )
     @OrderColumn(name = "idx")
     @Cache(usage = CacheConcurrencyStrategy.READ_ONLY)

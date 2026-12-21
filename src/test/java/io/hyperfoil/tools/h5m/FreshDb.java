@@ -36,6 +36,8 @@ public class FreshDb {
         // prevents stale cached entities when IDs are reused
         emf.getCache().evictAll();
         valueService.clearDetectionCache();
+        valueService.clearInFlightUploads();
+        valueService.clearSeriesCache();
 
         if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) {
             tm.rollback();

@@ -62,9 +62,10 @@ public abstract class NodeEntity extends PanacheEntityBase implements Comparable
             joinColumns = @JoinColumn(name = "child_id"),
             inverseJoinColumns = @JoinColumn(name = "parent_id"),
             uniqueConstraints = @UniqueConstraint(columnNames = {"child_id", "parent_id"}),
-            indexes = @Index(name = "idx_node_edge_parent", columnList = "parent_id")
+            indexes = @Index(name = "idx_node_edge_parent", columnList = "parent_id, child_id")
     )
     @OrderColumn(name = "idx")
+    @Cache(usage = CacheConcurrencyStrategy.READ_WRITE)
     public List<NodeEntity> sources;
 
     public List<NodeEntity> getSources() {return sources;}
