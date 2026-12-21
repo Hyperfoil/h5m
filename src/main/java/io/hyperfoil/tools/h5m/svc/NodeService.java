@@ -180,6 +180,7 @@ public class NodeService implements NodeServiceInterface {
         if(!node.isPersistent()){
             node.id = null;
             em.persist(node);
+            valueService.invalidateInFlightNodeGraphs();
         }
         return node;
     }
@@ -199,6 +200,7 @@ public class NodeService implements NodeServiceInterface {
             node.sources.add(node.group.root);
         }
         em.persist(node);
+        valueService.invalidateInFlightNodeGraphs();
         return apiMapper.toNode(node, new CycleAvoidingContext());
     }
 
@@ -217,6 +219,7 @@ public class NodeService implements NodeServiceInterface {
         node.sources = NodeEntity.findByIds(sources);
 
         em.persist(node);
+        valueService.invalidateInFlightNodeGraphs();
         return apiMapper.toNode(node, new CycleAvoidingContext());
     }
 
@@ -277,6 +280,7 @@ public class NodeService implements NodeServiceInterface {
                 }
             }
             em.merge(node);
+            valueService.invalidateInFlightNodeGraphs();
         }
         return node.id;
     }
@@ -405,6 +409,7 @@ public class NodeService implements NodeServiceInterface {
             org.hibernate.Cache hibernateCache = em.getEntityManagerFactory().unwrap(SessionFactory.class).getCache();
             hibernateCache.evictCollectionData(NodeEntity.class.getName() + ".sources");
             hibernateCache.evictDefaultQueryRegion();
+            valueService.invalidateInFlightNodeGraphs();
         }
     }
 

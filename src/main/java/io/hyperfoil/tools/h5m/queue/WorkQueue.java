@@ -69,6 +69,210 @@ public class WorkQueue implements BlockingQueue<Runnable> {
         }
     }
 
+    public void decrementAll(Collection<Work> works) {
+        if (works == null || works.isEmpty()) {
+            return;
+        }
+        fullyLock();
+        try {
+            for (Work work : works) {
+                activeWork.remove(work);
+            }
+            if (!runnables.isEmpty()) {
+                notEmpty.signalAll();
+            }
+        } finally {
+            fullyUnlock();
+        }
+    }
+
+    private static boolean containsSourceValueId(Work work, Long targetRootId) {
+        List<Long> ids = work.getSourceValueIds();
+        if (ids == null || ids.isEmpty()) {
+            return false;
+        }
+        if (ids.size() == 1) {
+            return targetRootId.equals(ids.getFirst());
+        }
+        return ids.contains(targetRootId);
+    }
+
+    private static void addActiveNodeIds(Work work, Set<Long> target) {
+        Set<io.hyperfoil.tools.h5m.entity.NodeEntity> nodes = work.getActiveNodes();
+        if (nodes == null || nodes.isEmpty()) {
+            return;
+        }
+        for (io.hyperfoil.tools.h5m.entity.NodeEntity node : nodes) {
+            if (node != null && node.id != null) {
+                target.add(node.id);
+            }
+        }
+    }
+
+    private boolean isUnblockedForRoot(Work cand, Set<Long> blockingNodeIds) {
+        Set<Long> ancestors = cand.getAncestorNodeIds();
+        if (ancestors != null) {
+            if (ancestors.isEmpty() || blockingNodeIds.isEmpty()) {
+                return true;
+            }
+            if (ancestors.size() <= blockingNodeIds.size()) {
+                for (Long ancId : ancestors) {
+                    if (blockingNodeIds.contains(ancId)) {
+                        return false;
+                    }
+                }
+            } else {
+                for (Long blockId : blockingNodeIds) {
+                    if (ancestors.contains(blockId)) {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+        for (Work active : activeWork) {
+            if (cand.dependsOn(active)) {
+                return false;
+            }
+        }
+        for (int i = 0, size = runnables.size(); i < size; i++) {
+            Runnable r = runnables.get(i);
+            if (r instanceof Work wr && r != cand && cand.dependsOn(wr)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Drains up to {@code maxExtra} mutually-independent, currently unblocked sibling
+     * {@link Work} items for the same single-root upload as {@code first} (which must
+     * already be in {@code activeWork}). Moves drained siblings from pending to active
+     * in a single lock acquisition so the worker can execute the entire wave batch in
+     * one database transaction.
+     */
+    public List<Work> drainReadySiblings(Work first, int maxExtra, int workerCount) {
+        if (first == null || maxExtra <= 0 || first.isCumulative()
+                || first.getActiveNodes() == null || first.getActiveNodes().isEmpty()
+                || first.getSourceValueIds() == null || first.getSourceValueIds().size() != 1) {
+            return List.of(first);
+        }
+        Long targetRootId = first.getSourceValueIds().getFirst();
+        if (targetRootId == null) {
+            return List.of(first);
+        }
+        boolean targetCascade = first.isCascade();
+        boolean targetDispatch = first.isDispatch();
+
+        List<Work> batch = null;
+        boolean becameEmpty = false;
+        fullyLock();
+        try {
+            if (runnables.isEmpty()) {
+                return List.of(first);
+            }
+            int sameRootPending = 0;
+            boolean hasOtherUploadWork = false;
+            for (int i = 0, size = runnables.size(); i < size; i++) {
+                Runnable r = runnables.get(i);
+                if (r instanceof Work cand) {
+                    List<Long> ids = cand.getSourceValueIds();
+                    if (ids != null && ids.size() == 1 && targetRootId.equals(ids.getFirst())) {
+                        if (!cand.isCumulative()
+                                && cand.isCascade() == targetCascade
+                                && cand.isDispatch() == targetDispatch
+                                && cand.getActiveNodes() != null
+                                && !cand.getActiveNodes().isEmpty()) {
+                            sameRootPending++;
+                        }
+                    } else {
+                        hasOtherUploadWork = true;
+                    }
+                }
+            }
+            if (sameRootPending == 0) {
+                return List.of(first);
+            }
+
+            int limit;
+            if (hasOtherUploadWork || workerCount <= 1) {
+                limit = maxExtra;
+            } else {
+                // Single upload running across multiple worker threads: split the ready
+                // wave evenly across workers so parallelism is preserved while still
+                // batching sibling nodes into far fewer transactions.
+                int totalInWave = 1 + sameRootPending;
+                int targetPerWorker = Math.max(4, (totalInWave + workerCount - 1) / workerCount);
+                limit = Math.min(maxExtra, targetPerWorker - 1);
+            }
+            if (limit <= 0) {
+                return List.of(first);
+            }
+
+            Set<Long> blockingNodeIds = new HashSet<>();
+            for (Work active : activeWork) {
+                if (containsSourceValueId(active, targetRootId)) {
+                    addActiveNodeIds(active, blockingNodeIds);
+                }
+            }
+            for (int i = 0, size = runnables.size(); i < size; i++) {
+                Runnable r = runnables.get(i);
+                if (r instanceof Work wr && containsSourceValueId(wr, targetRootId)) {
+                    addActiveNodeIds(wr, blockingNodeIds);
+                }
+            }
+
+            for (int i = 0; i < runnables.size(); i++) {
+                Runnable r = runnables.get(i);
+                if (!(r instanceof Work cand)) {
+                    continue;
+                }
+                List<Long> ids = cand.getSourceValueIds();
+                if (cand.isCumulative()
+                        || cand.isCascade() != targetCascade
+                        || cand.isDispatch() != targetDispatch
+                        || cand.getActiveNodes() == null
+                        || cand.getActiveNodes().isEmpty()
+                        || ids == null
+                        || ids.size() != 1
+                        || !targetRootId.equals(ids.getFirst())) {
+                    continue;
+                }
+                if (!isUnblockedForRoot(cand, blockingNodeIds)) {
+                    continue;
+                }
+                runnables.remove(i);
+                i--;
+                pendingWork.remove(cand);
+                activeWork.add(cand);
+                if (batch == null) {
+                    batch = new ArrayList<>(Math.min(limit + 1, sameRootPending + 1));
+                    batch.add(first);
+                }
+                batch.add(cand);
+                if (batch.size() - 1 >= limit) {
+                    break;
+                }
+            }
+            becameEmpty = batch != null && runnables.isEmpty();
+        } finally {
+            fullyUnlock();
+        }
+        if (becameEmpty) {
+            takeLock.lock();
+            try {
+                if (runnables.isEmpty()) {
+                    synchronized (this) {
+                        this.notify();
+                    }
+                }
+            } finally {
+                takeLock.unlock();
+            }
+        }
+        return batch != null ? batch : List.of(first);
+    }
+
     private void fullyLock(){
 //        putLock.lock();
         takeLock.lock();

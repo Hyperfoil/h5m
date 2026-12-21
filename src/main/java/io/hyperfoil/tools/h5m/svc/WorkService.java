@@ -49,6 +49,7 @@ public class WorkService implements WorkServiceInterface {
 
     private static final int RETRY_LIMIT = 5;
     private static final long RETRY_BASE_MS = 5;
+    private static final int MAX_WORK_BATCH_SIZE = 24;
 
     private static boolean isPessimisticLock(Throwable t) {
         for (Throwable cause = t; cause != null; cause = cause.getCause()) {
@@ -192,9 +193,17 @@ public class WorkService implements WorkServiceInterface {
      */
     List<Work> prepareWorks(List<Work> works) {
         WorkQueue workQueue = workExecutor.getWorkQueue();
-        List<Work> newWorks = new ArrayList<>();
+        List<Work> newWorks = new ArrayList<>(works.size());
+        Set<Work> seenNew = works.size() > 1 ? new HashSet<>(works.size() * 2) : null;
         for (Work work : works) {
-            if (workQueue.hasWork(work) || newWorks.contains(work)) {
+            if (workQueue.hasWork(work)) {
+                continue;
+            }
+            if (seenNew != null) {
+                if (!seenNew.add(work)) {
+                    continue;
+                }
+            } else if (newWorks.contains(work)) {
                 continue;
             }
             newWorks.add(work);
@@ -205,9 +214,12 @@ public class WorkService implements WorkServiceInterface {
         List<Work> toQueue = List.copyOf(newWorks);
         for (Work work : toQueue) {
             // Pre-compute ancestor node IDs while the Hibernate session is
-            // open. WorkQueue.sort() → dependsOn() runs in afterCompletion
+            // open (skipped when already populated from UploadNodeGraph).
+            // WorkQueue.sort() → dependsOn() runs in afterCompletion
             // (outside the session) and needs these for O(1) dependency checks.
-            work.precomputeAncestors();
+            if (work.getAncestorNodeIds() == null) {
+                work.precomputeAncestors();
+            }
             // Increment trackers for each work item (before afterCompletion decrement)
             processingService.incrementTrackers(work);
         }
@@ -345,12 +357,111 @@ public class WorkService implements WorkServiceInterface {
         }
     }
 
+    private void publishPostCommitDelta(CommittedUploadDelta delta) {
+        if (!delta.hasChanges()) {
+            return;
+        }
+        if (!delta.newValues.isEmpty()) {
+            valueService.recordInFlightValues(delta.uploadCtx, delta.newValues);
+            valueService.onUploadValuesCommitted(delta.uploadCtx, delta.newValues);
+        }
+        for (UpdatedInFlightValue upd : delta.updatedValues) {
+            valueService.updateInFlightValueData(delta.uploadCtx, upd.valueId(), upd.data(), upd.ephemeral());
+        }
+        for (Long delId : delta.deletedValueIds) {
+            valueService.removeInFlightEphemeralData(delId);
+        }
+        if (delta.invalidated) {
+            valueService.invalidateInFlightUpload(delta.uploadCtx);
+        }
+        if (!delta.invalidatedSeriesNodeIds.isEmpty()) {
+            valueService.invalidateSeriesForNodes(delta.invalidatedSeriesNodeIds);
+        }
+    }
+
+    /**
+     * Entry point used by {@link Work#run()} on worker threads. Coalesces
+     * mutually-independent, ready sibling {@link Work} items for the same
+     * upload into a single database transaction to cut per-node JTA/flush/WAL
+     * overhead while preserving single-item fallback on error or SQLite retry.
+     */
+    public void executeFromWorker(Work first) {
+        WorkQueue workQueue = workExecutor.getWorkQueue();
+        List<Work> batch = workQueue.drainReadySiblings(first, MAX_WORK_BATCH_SIZE - 1, corePoolSize);
+        if (batch.size() <= 1) {
+            execute(first);
+            return;
+        }
+        executeBatch(batch);
+    }
+
+    void executeBatch(List<Work> batch) {
+        if (batch.size() == 1) {
+            execute(batch.getFirst());
+            return;
+        }
+        WorkQueue workQueue = workExecutor.getWorkQueue();
+        Work first = batch.getFirst();
+        List<Long> sourceIds = first.getSourceValueIds();
+        ValueService.UploadContext uploadCtx = (sourceIds != null && sourceIds.size() == 1)
+                ? valueService.getInFlightUpload(sourceIds.getFirst())
+                : null;
+        boolean cascadeHandled = false;
+        boolean fallbackToSingle = false;
+        List<Work> cascadeToQueue = new ArrayList<>();
+        CommittedUploadDelta delta = new CommittedUploadDelta();
+        try {
+            long workStartCommitCounter = valueService.currentSeriesCommitCounter();
+            valueService.beginWorkSeriesScope(workStartCommitCounter, uploadCtx);
+            try {
+                QuarkusTransaction.requiringNew().call(() -> {
+                    executeBatchInTransaction(batch, uploadCtx, cascadeToQueue, delta);
+                    return null;
+                });
+            } finally {
+                valueService.endWorkSeriesScope();
+            }
+            publishPostCommitDelta(delta);
+            if (!cascadeToQueue.isEmpty()) {
+                enqueuePrepared(cascadeToQueue);
+                cascadeHandled = true;
+            }
+        } catch (Exception e) {
+            if (!cascadeHandled && !cascadeToQueue.isEmpty()) {
+                rollbackPrepared(cascadeToQueue);
+                cascadeHandled = true;
+            }
+            Log.debugf(e, "Batched Work execution failed (size=%d); falling back to per-item execution", batch.size());
+            fallbackToSingle = true;
+        } finally {
+            if (!cascadeHandled && !cascadeToQueue.isEmpty()) {
+                rollbackPrepared(cascadeToQueue);
+            }
+            if (!fallbackToSingle) {
+                workQueue.decrementAll(batch);
+                for (Work w : batch) {
+                    processingService.decrementTrackers(w);
+                    w.releaseReferences();
+                }
+            }
+        }
+        if (fallbackToSingle) {
+            for (Work w : batch) {
+                execute(w);
+            }
+        }
+    }
+
     public void execute(Work w){
         WorkQueue workQueue = workExecutor.getWorkQueue();
         boolean requeued = false;
         boolean cascadeHandled = false;
         List<Work> cascadeToQueue = new ArrayList<>();
         CommittedUploadDelta delta = new CommittedUploadDelta();
+        List<Long> sourceIds = w.getSourceValueIds();
+        ValueService.UploadContext uploadCtx = (sourceIds != null && sourceIds.size() == 1)
+                ? valueService.getInFlightUpload(sourceIds.getFirst())
+                : null;
         try {
             // Run DB work in a dedicated transaction so that cascade enqueueing,
             // workQueue.decrement(), and tracker completion (which triggers
@@ -360,10 +471,10 @@ public class WorkService implements WorkServiceInterface {
             // @Transactional runs in Narayana's LIFO afterCompletion order, i.e.,
             // BEFORE Hibernate's EntityInsertAction.doAfterTransactionCompletion().
             long workStartCommitCounter = valueService.currentSeriesCommitCounter();
-            valueService.beginWorkSeriesScope(workStartCommitCounter);
+            valueService.beginWorkSeriesScope(workStartCommitCounter, uploadCtx);
             try {
                 QuarkusTransaction.requiringNew().call(() -> {
-                    executeInTransaction(w, cascadeToQueue, delta);
+                    executeBatchInTransaction(List.of(w), uploadCtx, cascadeToQueue, delta);
                     return null;
                 });
             } finally {
@@ -372,24 +483,7 @@ public class WorkService implements WorkServiceInterface {
             // Publish newly committed values / ephemeral data into the in-flight upload
             // index and update/invalidate the RD series cache strictly AFTER commit
             // and BEFORE enqueueing cascade work.
-            if (delta.hasChanges()) {
-                if (!delta.newValues.isEmpty()) {
-                    valueService.recordInFlightValues(delta.uploadCtx, delta.newValues);
-                    valueService.onUploadValuesCommitted(delta.uploadCtx, delta.newValues);
-                }
-                for (UpdatedInFlightValue upd : delta.updatedValues) {
-                    valueService.updateInFlightValueData(delta.uploadCtx, upd.valueId(), upd.data(), upd.ephemeral());
-                }
-                for (Long delId : delta.deletedValueIds) {
-                    valueService.removeInFlightEphemeralData(delId);
-                }
-                if (delta.invalidated) {
-                    valueService.invalidateInFlightUpload(delta.uploadCtx);
-                }
-                if (!delta.invalidatedSeriesNodeIds.isEmpty()) {
-                    valueService.invalidateSeriesForNodes(delta.invalidatedSeriesNodeIds);
-                }
-            }
+            publishPostCommitDelta(delta);
             if (!cascadeToQueue.isEmpty()) {
                 enqueuePrepared(cascadeToQueue);
                 cascadeHandled = true;
@@ -423,7 +517,8 @@ public class WorkService implements WorkServiceInterface {
         }
     }
 
-    private void executeInTransaction(Work w, List<Work> cascadeToQueue, CommittedUploadDelta delta) throws Exception {
+    private void executeBatchInTransaction(List<Work> batch, ValueService.UploadContext uploadCtx,
+                                           List<Work> cascadeToQueue, CommittedUploadDelta delta) throws Exception {
         // Batch-load source values via findMultiple() to hit the Hibernate 2LC.
         // Previously used a JPQL LEFT JOIN FETCH workaround for Hibernate 7's
         // HHH-20773 (2LC not caching @Basic(LAZY) data on entities with associations),
@@ -433,12 +528,10 @@ public class WorkService implements WorkServiceInterface {
         // Note: Entity Graph (fetchgraph/loadgraph) was tested but causes
         // a 3x regression despite generating identical SQL — the overhead
         // is in Hibernate's entity initialization, not in query generation.
-        List<ValueEntity> sourceValues;
-        List<Long> sourceIds = w.getSourceValueIds();
-        ValueService.UploadContext uploadCtx = (sourceIds != null && sourceIds.size() == 1)
-                ? valueService.getInFlightUpload(sourceIds.getFirst())
-                : null;
+        Work first = batch.getFirst();
+        List<Long> sourceIds = first.getSourceValueIds();
         delta.uploadCtx = uploadCtx;
+        List<ValueEntity> sourceValues;
         if (sourceIds == null || sourceIds.isEmpty()) {
             sourceValues = List.of();
         } else if (uploadCtx != null) {
@@ -454,43 +547,61 @@ public class WorkService implements WorkServiceInterface {
         }
 
         // Reload active nodes in this transaction's persistence context —
-        // calculateValues() accesses node.sources which is lazy
-        Set<NodeEntity> activeNodes = new HashSet<>();
-        for (NodeEntity an : w.getActiveNodes()) {
-            NodeEntity managed = em.find(NodeEntity.class, an.id);
-            if (managed != null) {
-                activeNodes.add(managed);
+        // calculateValues() accesses node.sources which is lazy.
+        List<Long> activeNodeIds = new ArrayList<>(batch.size());
+        Set<Long> seenActiveNodeIds = batch.size() > 1 ? new HashSet<>(batch.size() * 2) : null;
+        for (Work w : batch) {
+            if (w.getActiveNodes() == null) continue;
+            for (NodeEntity an : w.getActiveNodes()) {
+                if (an != null && an.id != null) {
+                    if (seenActiveNodeIds == null || seenActiveNodeIds.add(an.id)) {
+                        activeNodeIds.add(an.id);
+                    }
+                }
             }
         }
-        if(activeNodes.isEmpty() || sourceValues.isEmpty()){
+        List<NodeEntity> activeNodes;
+        if (activeNodeIds.size() == 1) {
+            NodeEntity managed = em.find(NodeEntity.class, activeNodeIds.getFirst());
+            activeNodes = managed != null ? List.of(managed) : List.of();
+        } else if (activeNodeIds.isEmpty()) {
+            activeNodes = List.of();
+        } else {
+            activeNodes = em.unwrap(Session.class)
+                    .findMultiple(NodeEntity.class, activeNodeIds)
+                    .stream()
+                    .filter(Objects::nonNull)
+                    .toList();
+        }
+        if (activeNodes.isEmpty() || sourceValues.isEmpty()) {
             // Nothing to process — still need to decrement trackers if finally won't
-            if (w.getActiveNodes() == null || w.getActiveNodes().isEmpty()) {
-                processingService.decrementTrackers(w);
+            for (Work w : batch) {
+                if (w.getActiveNodes() == null || w.getActiveNodes().isEmpty()) {
+                    processingService.decrementTrackers(w);
+                }
             }
             return;
         }
 
-        //looping over values works for Jq / Js nodes but what about cross test comparison
-        //calculateValue should probably accept all sourceValues and leave it to the node function to decide
-        List<ValueEntity> calculated = new ArrayList<>();
-        for(NodeEntity node : activeNodes){
-            List<ValueEntity> thisIteration = nodeService.calculateValues(node, sourceValues);
-            calculated.addAll(thisIteration);
-        }
-        if (calculated.isEmpty()) {
-            // Node produced no values (e.g., JQ expression didn't match the data).
-            // Skip the dedup loop and cascade — no DB queries needed.
-            return;
-        }
-        List<ValueEntity> newOrUpdated = new ArrayList<>();
+        List<ValueEntity> allNewOrUpdated = new ArrayList<>();
         List<ValueEntity> toPersist = new ArrayList<>();
-        for(ValueEntity v : sourceValues) {
-            for(NodeEntity activeNode : activeNodes){
+        for (NodeEntity activeNode : activeNodes) {
+            List<ValueEntity> calculated = nodeService.calculateValues(activeNode, sourceValues);
+            if (calculated.isEmpty()) {
+                continue;
+            }
+            // Make mutable copy only when deduplicating against existing descendants
+            List<ValueEntity> remaining = null;
+            for (ValueEntity v : sourceValues) {
                 Map<String, ValueEntity> descendants = valueService.getDescendantValueByPath(v, activeNode);
-                if(descendants.isEmpty()){
+                if (descendants.isEmpty()) {
                     toPersist.addAll(calculated);
-                }else {
-                    for (Iterator<ValueEntity> iter = calculated.iterator(); iter.hasNext(); ) {
+                    allNewOrUpdated.addAll(calculated);
+                } else {
+                    if (remaining == null) {
+                        remaining = new ArrayList<>(calculated);
+                    }
+                    for (Iterator<ValueEntity> iter = remaining.iterator(); iter.hasNext(); ) {
                         ValueEntity newValue = iter.next();
                         String path = valueService.computePath(uploadCtx, newValue);
                         if (descendants.containsKey(path)) {
@@ -524,27 +635,33 @@ public class WorkService implements WorkServiceInterface {
                                 if (existingValue.node != null && existingValue.node.getId() != null) {
                                     delta.invalidatedSeriesNodeIds.add(existingValue.node.getId());
                                 }
-                                newOrUpdated.add(existingValue);
+                                allNewOrUpdated.add(existingValue);
                             }
                             descendants.remove(path);//remove it so we know what is left over
                         } else {
                             toPersist.add(newValue);
                         }
                     }
-                }
-                if(!descendants.isEmpty()){//values that need to be deleted
-                    for (ValueEntity toDelete : descendants.values()) {
-                        if (toDelete.node != null && toDelete.node.getId() != null) {
-                            delta.invalidatedSeriesNodeIds.add(toDelete.node.getId());
+                    allNewOrUpdated.addAll(remaining);
+                    if (!descendants.isEmpty()) {//values that need to be deleted
+                        for (ValueEntity toDelete : descendants.values()) {
+                            if (toDelete.node != null && toDelete.node.getId() != null) {
+                                delta.invalidatedSeriesNodeIds.add(toDelete.node.getId());
+                            }
+                            valueService.delete(toDelete);
+                            delta.deletedValueIds.add(toDelete.id);
                         }
-                        valueService.delete(toDelete);
-                        delta.deletedValueIds.add(toDelete.id);
-                    }
-                    if (uploadCtx != null) {
-                        delta.invalidated = true;
+                        if (uploadCtx != null) {
+                            delta.invalidated = true;
+                        }
                     }
                 }
             }
+        }
+        if (allNewOrUpdated.isEmpty() && toPersist.isEmpty()) {
+            // Nodes produced no values (e.g., JQ expression didn't match the data).
+            // Skip persistence and cascade — no DB writes needed.
+            return;
         }
         if (!toPersist.isEmpty()) {
             if (uploadCtx != null) {
@@ -590,15 +707,19 @@ public class WorkService implements WorkServiceInterface {
                 valueService.createAllForWork(toPersist);
             }
         }
-        newOrUpdated.addAll(calculated);
-        if(!newOrUpdated.isEmpty()){
-            Set<NodeEntity> createdValues = newOrUpdated.stream().map(v->v.node).collect(Collectors.toSet());
-            List<Work> allCascadeWork = w.isCascade() ? new ArrayList<>() : List.of();
-            for(NodeEntity node : createdValues){
-                if(node.isDetection()){
+        if (!allNewOrUpdated.isEmpty()) {
+            Set<NodeEntity> createdValues = allNewOrUpdated.stream().map(v -> v.node).collect(Collectors.toSet());
+            boolean cascade = first.isCascade();
+            boolean dispatch = first.isDispatch();
+            List<Work> allCascadeWork = cascade ? new ArrayList<>() : List.of();
+            Set<Long> seenDependentIds = cascade ? new HashSet<>() : null;
+            List<Long> cascadeSourceValueIds = cascade ? sourceValues.stream().map(ValueEntity::getId).toList() : null;
+            ValueService.UploadNodeGraph nodeGraph = uploadCtx != null ? uploadCtx.nodeGraph : null;
+            for (NodeEntity node : createdValues) {
+                if (node.isDetection()) {
                     // Build enriched Change records from the detection values
                     // already in memory — no additional DB lookups needed
-                    List<Change> changes = newOrUpdated.stream()
+                    List<Change> changes = allNewOrUpdated.stream()
                             .filter(v -> v.node.equals(node))
                             .map(v -> new Change(
                                     v.getId(),
@@ -618,17 +739,29 @@ public class WorkService implements WorkServiceInterface {
                     String folderName = folder != null ? folder.name : "unknown";
                     // Derive rootValueId from sourceValueIds — for upload work,
                     // the first ID is the root value (upload ID)
-                    long rootValueId = w.getSourceValueIds().isEmpty() ? -1L : w.getSourceValueIds().getFirst();
-                    changeEvent.fire(new ChangeEvent(folderId, folderName, changes, w.isDispatch(), rootValueId));
+                    long rootValueId = first.getSourceValueIds().isEmpty() ? -1L : first.getSourceValueIds().getFirst();
+                    changeEvent.fire(new ChangeEvent(folderId, folderName, changes, dispatch, rootValueId));
                 }
                 // Cascade work inherits source value IDs and dispatch flag, so
                 // tracker association is derived automatically via findTrackers()
-                if(w.isCascade()) {
-                    List<Long> sourceValueIds = sourceValues.stream().map(ValueEntity::getId).toList();
-                    for (NodeEntity dependent : nodeService.getDependentNodes(node)) {
-                        Work cascaded = new Work(dependent, dependent.sources, sourceValueIds);
-                        cascaded.setDispatch(w.isDispatch());
-                        allCascadeWork.add(cascaded);
+                if (cascade) {
+                    if (nodeGraph != null) {
+                        for (NodeEntity depStub : nodeGraph.getDependentStubs(node.id)) {
+                            if (seenDependentIds.add(depStub.id)) {
+                                Work cascaded = new Work(depStub, nodeGraph.getSourceStubs(depStub.id), cascadeSourceValueIds);
+                                cascaded.setPrecomputedAncestors(nodeGraph.getAncestorNodeIds(depStub.id));
+                                cascaded.setDispatch(dispatch);
+                                allCascadeWork.add(cascaded);
+                            }
+                        }
+                    } else {
+                        for (NodeEntity dependent : nodeService.getDependentNodes(node)) {
+                            if (seenDependentIds.add(dependent.id)) {
+                                Work cascaded = new Work(dependent, dependent.sources, cascadeSourceValueIds);
+                                cascaded.setDispatch(dispatch);
+                                allCascadeWork.add(cascaded);
+                            }
+                        }
                     }
                 }
             }

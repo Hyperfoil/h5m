@@ -775,4 +775,179 @@ public class RecalculateWorkQueueTest {
         }
         tm.commit();
     }
+
+    @Test
+    public void workerWaveBatchingCoalescesIndependentSiblingsRespectsDependenciesAndUsesUploadNodeGraph() throws Exception {
+        String testName = StackWalker.getInstance()
+                .walk(s -> s.skip(0).findFirst())
+                .get()
+                .getMethodName();
+        tm.begin();
+        long folderId = folderService.create(testName).id();
+        FolderEntity folder = folderService.read(folderId);
+
+        NodeEntity ds = new JqNode("ds", ".ds", folder.group.root);
+        ds.group = folder.group;
+        ds.persist();
+
+        // 4 independent sibling nodes under ds, plus childOfA depending on a,
+        // plus combined depending on all 4 siblings (tests cascade dedup across batch).
+        NodeEntity a = new JqNode("a", ".a", ds);
+        a.group = folder.group;
+        a.persist();
+        NodeEntity b = new JqNode("b", ".b", ds);
+        b.group = folder.group;
+        b.persist();
+        NodeEntity c = new JqNode("c", ".c", ds);
+        c.group = folder.group;
+        c.persist();
+        NodeEntity d = new JqNode("d", ".d", ds);
+        d.group = folder.group;
+        d.persist();
+
+        NodeEntity childOfA = new JqNode("childOfA", ". * 10", a);
+        childOfA.group = folder.group;
+        childOfA.persist();
+
+        io.hyperfoil.tools.h5m.entity.node.FingerprintNode combined =
+                new io.hyperfoil.tools.h5m.entity.node.FingerprintNode("combined", "", List.of(a, b, c, d));
+        combined.group = folder.group;
+        combined.persist();
+        tm.commit();
+
+        long uploadId = valueService.createRootValue(
+                folderId, JqValues.parse("{\"ds\":{\"a\":1,\"b\":2,\"c\":3,\"d\":4}}"));
+        ValueService.UploadContext ctx = valueService.getInFlightUpload(uploadId);
+        assertNotNull(ctx);
+        assertNotNull(ctx.nodeGraph, "UploadNodeGraph snapshot should be attached to UploadContext");
+
+        // Step 1: Execute ds — cascades all 4 independent siblings {a, b, c, d}
+        Runnable todo = workService.getQueue().poll();
+        assertInstanceOf(Work.class, todo);
+        workService.execute((Work) todo);
+        assertEquals(4, workService.getQueue().size(), "ds should enqueue 4 sibling Work items");
+
+        // Step 2: Worker executes ONE executeFromWorker() call — must coalesce all 4 siblings into ONE transaction
+        Runnable firstSibling = workService.getQueue().poll();
+        assertInstanceOf(Work.class, firstSibling);
+        workService.executeFromWorker((Work) firstSibling);
+
+        // All 4 siblings produced values in one batch, and only 2 deduplicated downstream works
+        // (childOfA + combined — NOT 4 duplicate combined works) should be queued.
+        assertEquals(2, workService.getQueue().size(),
+                "Batched siblings should produce exactly childOfA + 1 deduplicated combined Work");
+        assertEquals(1, valueService.getNodeValues(a.id).size());
+        assertEquals(1, valueService.getNodeValues(b.id).size());
+        assertEquals(1, valueService.getNodeValues(c.id).size());
+        assertEquals(1, valueService.getNodeValues(d.id).size());
+
+        // Step 3: Verify UploadNodeGraph invalidates when nodeService.update() runs
+        tm.begin();
+        NodeEntity managedChild = nodeService.read(childOfA.id);
+        managedChild.operation = ". * 100";
+        nodeService.update(managedChild);
+        tm.commit();
+        assertNull(ctx.nodeGraph, "Node update must invalidate in-flight UploadNodeGraph snapshots");
+
+        // Step 4: Drain remaining wave via executeFromWorker() — upload completes cleanly with exact tracker balance
+        while (!workService.getQueue().isEmpty()) {
+            Runnable next = workService.getQueue().poll();
+            assertInstanceOf(Work.class, next);
+            workService.executeFromWorker((Work) next);
+        }
+        assertNull(processingService.getByRootValueId(uploadId), "Upload tracker must complete cleanly after batched waves");
+        assertNull(valueService.getInFlightUpload(uploadId), "UploadContext must be cleared on completion");
+        assertEquals(JqNumber.of(100), valueService.getNodeValues(childOfA.id).getFirst().data());
+        assertEquals(1, valueService.getNodeValues(combined.id).size());
+    }
+
+    @Test
+    public void hasAnyValueForNodeCacheServesZeroSqlUpdatesOnCommitAndInvalidatesOnDelete() throws Exception {
+        String testName = StackWalker.getInstance()
+                .walk(s -> s.skip(0).findFirst())
+                .get()
+                .getMethodName();
+        tm.begin();
+        long folderId = folderService.create(testName).id();
+        FolderEntity folder = folderService.read(folderId);
+
+        NodeEntity leaf = new JqNode("leaf", ".v", folder.group.root);
+        leaf.group = folder.group;
+        leaf.persist();
+        tm.commit();
+
+        Statistics stats = em.getEntityManagerFactory().unwrap(SessionFactory.class).getStatistics();
+        boolean prevStats = stats.isStatisticsEnabled();
+        stats.setStatisticsEnabled(true);
+        try {
+            // 1) Cold miss caches false; second call inside Work scope uses 0 SQL
+            tm.begin();
+            try {
+                valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
+                try {
+                    assertFalse(valueService.hasAnyValueForNode(leaf.id), "No values yet");
+                    stats.clear();
+                    assertFalse(valueService.hasAnyValueForNode(leaf.id), "Cached false");
+                    assertEquals(0, stats.getPrepareStatementCount(),
+                            "Cached hasAnyValueForNode(false) must execute zero SQL statements");
+                } finally {
+                    valueService.endWorkSeriesScope();
+                }
+                tm.commit();
+            } catch (Throwable t) {
+                if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+                throw t;
+            }
+
+            // 2) Upload commits a value for leaf -> cache updates to true post-commit (0 SQL on next check)
+            valueService.createRootValue(folderId, JqValues.parse("{\"v\": 42}"));
+            while (!workService.getQueue().isEmpty()) {
+                Runnable todo = workService.getQueue().poll();
+                assertInstanceOf(Work.class, todo);
+                workService.execute((Work) todo);
+            }
+
+            tm.begin();
+            try {
+                valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
+                try {
+                    stats.clear();
+                    assertTrue(valueService.hasAnyValueForNode(leaf.id),
+                            "Post-commit write-through must flip cached hasAnyValueForNode to true");
+                    assertEquals(0, stats.getPrepareStatementCount(),
+                            "Cached hasAnyValueForNode(true) must execute zero SQL statements");
+                } finally {
+                    valueService.endWorkSeriesScope();
+                }
+                tm.commit();
+            } catch (Throwable t) {
+                if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+                throw t;
+            }
+
+            // 3) Deleting the value invalidates cache so next check reloads false from DB
+            List<Value> vals = valueService.getNodeValues(leaf.id);
+            assertEquals(1, vals.size());
+            tm.begin();
+            valueService.delete(valueService.byId(vals.getFirst().id()));
+            tm.commit();
+
+            tm.begin();
+            try {
+                valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
+                try {
+                    assertFalse(valueService.hasAnyValueForNode(leaf.id),
+                            "Deleting last value must invalidate hasAnyValueForNode cache");
+                } finally {
+                    valueService.endWorkSeriesScope();
+                }
+                tm.commit();
+            } catch (Throwable t) {
+                if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+                throw t;
+            }
+        } finally {
+            stats.setStatisticsEnabled(prevStats);
+        }
+    }
 }

@@ -15,7 +15,7 @@ import io.hyperfoil.tools.h5m.entity.ValueEntity;
 import io.hyperfoil.tools.h5m.entity.mapper.ApiMapper;
 import io.hyperfoil.tools.h5m.entity.work.Work;
 import io.hyperfoil.tools.h5m.entity.mapper.CycleAvoidingContext;
-import io.hyperfoil.tools.h5m.entity.node.RootNode;
+import io.hyperfoil.tools.h5m.entity.node.*;
 import io.hyperfoil.tools.h5m.queue.KahnDagSort;
 import io.hyperfoil.tools.yaup.HashedLists;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -203,7 +203,12 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
+    private static final int NODE_HAS_VALUE_CACHE_MAX_ENTRIES = 16384;
+
+    private record WorkExecutionScope(long startCommitCounter, UploadContext uploadCtx) {}
+
     private final ConcurrentHashMap<SeriesKey, CachedSeries> seriesCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Boolean> nodeHasAnyValueCache = new ConcurrentHashMap<>();
     private final Map<Long, Set<SeriesKey>> seriesKeysByNodeId = new HashMap<>();
     private final LinkedHashSet<SeriesKey> seriesInsertionOrder = new LinkedHashSet<>();
     private final Map<Long, Long> seriesNodeVersions = new HashMap<>();
@@ -212,22 +217,26 @@ public class ValueService implements ValueServiceInterface {
     private final AtomicLong globalSeriesInvalidationEpoch = new AtomicLong(0);
     private final AtomicLong globalSeriesCommitCounter = new AtomicLong(0);
     private int totalCachedSeriesPoints = 0;
-    private final ThreadLocal<Long> workSeriesScopeStartEpoch = new ThreadLocal<>();
+    private final ThreadLocal<WorkExecutionScope> workExecutionScope = new ThreadLocal<>();
 
     public long currentSeriesCommitCounter() {
         return globalSeriesCommitCounter.get();
     }
 
     public void beginWorkSeriesScope(long startCommitCounter) {
-        workSeriesScopeStartEpoch.set(startCommitCounter);
+        beginWorkSeriesScope(startCommitCounter, null);
+    }
+
+    public void beginWorkSeriesScope(long startCommitCounter, UploadContext uploadCtx) {
+        workExecutionScope.set(new WorkExecutionScope(startCommitCounter, uploadCtx));
     }
 
     public void endWorkSeriesScope() {
-        workSeriesScopeStartEpoch.remove();
+        workExecutionScope.remove();
     }
 
     public boolean isSeriesCacheEligible() {
-        return workSeriesScopeStartEpoch.get() != null;
+        return workExecutionScope.get() != null;
     }
 
     private long nodeVersionLocked(long nodeId) {
@@ -285,6 +294,7 @@ public class ValueService implements ValueServiceInterface {
         synchronized (seriesInstallLock) {
             globalSeriesInvalidationEpoch.incrementAndGet();
             seriesCache.clear();
+            nodeHasAnyValueCache.clear();
             seriesKeysByNodeId.clear();
             seriesInsertionOrder.clear();
             seriesNodeVersions.clear();
@@ -296,6 +306,7 @@ public class ValueService implements ValueServiceInterface {
         globalSeriesCommitCounter.incrementAndGet();
         synchronized (seriesInstallLock) {
             bumpNodeVersionLocked(nodeId);
+            nodeHasAnyValueCache.remove(nodeId);
             Set<SeriesKey> keys = seriesKeysByNodeId.remove(nodeId);
             if (keys != null) {
                 for (SeriesKey key : keys) {
@@ -314,6 +325,7 @@ public class ValueService implements ValueServiceInterface {
             for (Long nodeId : nodeIds) {
                 if (nodeId == null) continue;
                 bumpNodeVersionLocked(nodeId);
+                nodeHasAnyValueCache.remove(nodeId);
                 Set<SeriesKey> keys = seriesKeysByNodeId.remove(nodeId);
                 if (keys != null) {
                     for (SeriesKey key : keys) {
@@ -438,9 +450,6 @@ public class ValueService implements ValueServiceInterface {
             return;
         }
         globalSeriesCommitCounter.incrementAndGet();
-        if (seriesCache.isEmpty() && activeSeriesLoads.get() == 0) {
-            return;
-        }
         long firstNodeId = newValues.getFirst().nodeId;
         Set<Long> extraNodeIds = null;
         for (int i = 1, size = newValues.size(); i < size; i++) {
@@ -453,15 +462,26 @@ public class ValueService implements ValueServiceInterface {
                 extraNodeIds.add(nid);
             }
         }
+        if (seriesCache.isEmpty() && activeSeriesLoads.get() == 0 && nodeHasAnyValueCache.isEmpty()) {
+            return;
+        }
         List<Map.Entry<SeriesKey, CachedSeries>> affected = null;
         synchronized (seriesInstallLock) {
             if (extraNodeIds == null) {
                 bumpNodeVersionLocked(firstNodeId);
+                if (nodeHasAnyValueCache.size() < NODE_HAS_VALUE_CACHE_MAX_ENTRIES
+                        || nodeHasAnyValueCache.containsKey(firstNodeId)) {
+                    nodeHasAnyValueCache.put(firstNodeId, Boolean.TRUE);
+                }
                 affected = collectAffectedSeriesLocked(firstNodeId, null, null);
             } else {
                 Set<SeriesKey> seenKeys = new HashSet<>();
                 for (Long nid : extraNodeIds) {
                     bumpNodeVersionLocked(nid);
+                    if (nodeHasAnyValueCache.size() < NODE_HAS_VALUE_CACHE_MAX_ENTRIES
+                            || nodeHasAnyValueCache.containsKey(nid)) {
+                        nodeHasAnyValueCache.put(nid, Boolean.TRUE);
+                    }
                     affected = collectAffectedSeriesLocked(nid, affected, seenKeys);
                 }
             }
@@ -610,6 +630,230 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
+    /**
+     * Immutable per-upload snapshot of the folder's node DAG (loaded once in
+     * {@link #createRootValue(long, JqValue)}). Eliminates per-Work
+     * {@code getDependentNodes} HQL lookups, {@code Work.precomputeAncestors}
+     * Hibernate collection walks, and {@code computeAllowed*NodeIds} graph walks.
+     * Invalidated immediately if any node definition changes mid-upload.
+     */
+    public static final class UploadNodeGraph {
+        private record AllowedNodeKey(long rootNodeId, List<Long> targetNodeIds) {}
+
+        final Map<Long, NodeEntity> stubById;
+        final Map<Long, List<NodeEntity>> dependentStubsByNodeId;
+        final Map<Long, List<NodeEntity>> sourceStubsByNodeId;
+        final Map<Long, List<Long>> parentIdsByNodeId;
+        final Map<Long, Set<Long>> ancestorNodeIdsByNodeId;
+        final ConcurrentHashMap<AllowedNodeKey, Optional<Set<Long>>> allowedNodeCache = new ConcurrentHashMap<>();
+
+        UploadNodeGraph(Map<Long, NodeEntity> stubById,
+                        Map<Long, List<NodeEntity>> dependentStubsByNodeId,
+                        Map<Long, List<NodeEntity>> sourceStubsByNodeId,
+                        Map<Long, List<Long>> parentIdsByNodeId,
+                        Map<Long, Set<Long>> ancestorNodeIdsByNodeId) {
+            this.stubById = stubById;
+            this.dependentStubsByNodeId = dependentStubsByNodeId;
+            this.sourceStubsByNodeId = sourceStubsByNodeId;
+            this.parentIdsByNodeId = parentIdsByNodeId;
+            this.ancestorNodeIdsByNodeId = ancestorNodeIdsByNodeId;
+        }
+
+        public List<NodeEntity> getDependentStubs(long nodeId) {
+            return dependentStubsByNodeId.getOrDefault(nodeId, List.of());
+        }
+
+        public List<NodeEntity> getSourceStubs(long nodeId) {
+            return sourceStubsByNodeId.getOrDefault(nodeId, List.of());
+        }
+
+        public Set<Long> getAncestorNodeIds(long nodeId) {
+            return ancestorNodeIdsByNodeId.getOrDefault(nodeId, Collections.emptySet());
+        }
+
+        boolean containsNode(Long nodeId) {
+            return nodeId != null && stubById.containsKey(nodeId);
+        }
+
+        boolean containsAllNodes(Collection<Long> nodeIds) {
+            for (Long id : nodeIds) {
+                if (id == null || !stubById.containsKey(id)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        Set<Long> computeAllowedNodeIds(long rootNodeId, Collection<Long> targetNodeIds) {
+            List<Long> targets = targetNodeIds instanceof List<Long> l ? l : List.copyOf(targetNodeIds);
+            AllowedNodeKey key = new AllowedNodeKey(rootNodeId, targets);
+            Optional<Set<Long>> cached = allowedNodeCache.get(key);
+            if (cached != null) {
+                return cached.orElse(null);
+            }
+            Set<Long> computed = computeAllowedUncached(rootNodeId, targets);
+            Set<Long> frozen = computed != null ? Collections.unmodifiableSet(computed) : null;
+            allowedNodeCache.put(key, frozen != null ? Optional.of(frozen) : Optional.empty());
+            return frozen;
+        }
+
+        private Set<Long> computeAllowedUncached(long rootNodeId, List<Long> targets) {
+            Set<Long> allowed = new HashSet<>();
+            for (Long targetId : targets) {
+                if (targetId == null || targetId == rootNodeId) {
+                    return null;
+                }
+                List<Long> directParents = parentIdsByNodeId.get(targetId);
+                if (directParents == null || directParents.isEmpty()) {
+                    return null;
+                }
+                boolean reachedRoot = false;
+                Set<Long> visited = new HashSet<>();
+                ArrayDeque<Long> stack = new ArrayDeque<>();
+                stack.push(targetId);
+                while (!stack.isEmpty()) {
+                    long curId = stack.pop();
+                    if (curId == rootNodeId) {
+                        reachedRoot = true;
+                        continue;
+                    }
+                    if (visited.add(curId)) {
+                        allowed.add(curId);
+                        List<Long> parents = parentIdsByNodeId.get(curId);
+                        if (parents != null) {
+                            for (Long pid : parents) {
+                                stack.push(pid);
+                            }
+                        }
+                    }
+                }
+                if (!reachedRoot) {
+                    return null;
+                }
+            }
+            return allowed;
+        }
+    }
+
+    private static NodeEntity createDetachedNodeStub(NodeEntity node) {
+        NodeEntity stub = switch (node.type()) {
+            case EDIVISIVE -> new EDivisive();
+            case FINGERPRINT -> new FingerprintNode();
+            case FIXED_THRESHOLD -> new FixedThreshold();
+            case JQ -> new JqNode();
+            case JS -> new JsNode();
+            case JSONATA -> new JsonataNode();
+            case RELATIVE_DIFFERENCE -> new RelativeDifference();
+            case ROOT -> new RootNode();
+            case STDDEV_ANOMALY -> new StdDevAnomaly();
+            case SPLIT -> new SplitNode();
+            case USER_INPUT -> new UserInputNode();
+        };
+        stub.id = node.id;
+        stub.name = node.name;
+        stub.operation = node.operation;
+        stub.sources = List.of();
+        return stub;
+    }
+
+    @SuppressWarnings("unchecked")
+    private UploadNodeGraph buildUploadNodeGraph(FolderEntity folder) {
+        Map<Long, NodeEntity> stubById = new HashMap<>();
+        if (folder.group.root != null && folder.group.root.id != null) {
+            stubById.put(folder.group.root.id, createDetachedNodeStub(folder.group.root));
+        }
+        if (folder.group.sources != null) {
+            for (NodeEntity n : folder.group.sources) {
+                if (n != null && n.id != null) {
+                    stubById.put(n.id, createDetachedNodeStub(n));
+                }
+            }
+        }
+        if (stubById.isEmpty()) {
+            return null;
+        }
+        List<Object[]> edges = em.createNativeQuery("""
+                SELECT ne.parent_id, ne.child_id
+                FROM node_edge ne
+                WHERE ne.child_id IN (:nodeIds) OR ne.parent_id IN (:nodeIds)
+                ORDER BY ne.child_id, ne.idx
+                """)
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("nodeIds", stubById.keySet())
+                .getResultList();
+
+        Map<Long, List<Long>> parentIdsByNodeId = new HashMap<>();
+        Map<Long, List<NodeEntity>> sourceStubsByNodeId = new HashMap<>();
+        Map<Long, LinkedHashSet<Long>> dependentIdsByNodeId = new HashMap<>();
+        for (Object[] row : edges) {
+            long parentId = ((Number) row[0]).longValue();
+            long childId = ((Number) row[1]).longValue();
+            NodeEntity parentStub = stubById.get(parentId);
+            if (parentStub == null) {
+                NodeEntity loaded = em.find(NodeEntity.class, parentId);
+                if (loaded == null) return null;
+                parentStub = createDetachedNodeStub(loaded);
+                stubById.put(parentId, parentStub);
+            }
+            NodeEntity childStub = stubById.get(childId);
+            if (childStub == null) {
+                NodeEntity loaded = em.find(NodeEntity.class, childId);
+                if (loaded == null) return null;
+                childStub = createDetachedNodeStub(loaded);
+                stubById.put(childId, childStub);
+            }
+            parentIdsByNodeId.computeIfAbsent(childId, _ -> new ArrayList<>(2)).add(parentId);
+            sourceStubsByNodeId.computeIfAbsent(childId, _ -> new ArrayList<>(2)).add(parentStub);
+            dependentIdsByNodeId.computeIfAbsent(parentId, _ -> new LinkedHashSet<>()).add(childId);
+        }
+
+        Map<Long, List<NodeEntity>> dependentStubsByNodeId = new HashMap<>(dependentIdsByNodeId.size() * 2);
+        for (Map.Entry<Long, LinkedHashSet<Long>> e : dependentIdsByNodeId.entrySet()) {
+            List<NodeEntity> deps = new ArrayList<>(e.getValue().size());
+            for (Long depId : e.getValue()) {
+                deps.add(stubById.get(depId));
+            }
+            dependentStubsByNodeId.put(e.getKey(), Collections.unmodifiableList(deps));
+        }
+
+        Map<Long, List<Long>> frozenParentIds = new HashMap<>(parentIdsByNodeId.size() * 2);
+        for (Map.Entry<Long, List<Long>> e : parentIdsByNodeId.entrySet()) {
+            frozenParentIds.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
+        }
+        Map<Long, List<NodeEntity>> frozenSourceStubs = new HashMap<>(sourceStubsByNodeId.size() * 2);
+        for (Map.Entry<Long, List<NodeEntity>> e : sourceStubsByNodeId.entrySet()) {
+            frozenSourceStubs.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
+        }
+
+        Map<Long, Set<Long>> ancestorsByNodeId = new HashMap<>(stubById.size() * 2);
+        for (Long nodeId : stubById.keySet()) {
+            List<Long> directParents = frozenParentIds.get(nodeId);
+            if (directParents == null || directParents.isEmpty()) {
+                ancestorsByNodeId.put(nodeId, Collections.emptySet());
+                continue;
+            }
+            Set<Long> ancestors = new HashSet<>();
+            ArrayDeque<Long> queue = new ArrayDeque<>(directParents);
+            while (!queue.isEmpty()) {
+                Long pid = queue.poll();
+                if (ancestors.add(pid)) {
+                    List<Long> grandParents = frozenParentIds.get(pid);
+                    if (grandParents != null) {
+                        queue.addAll(grandParents);
+                    }
+                }
+            }
+            ancestorsByNodeId.put(nodeId, Collections.unmodifiableSet(ancestors));
+        }
+
+        return new UploadNodeGraph(
+                Collections.unmodifiableMap(stubById),
+                Collections.unmodifiableMap(dependentStubsByNodeId),
+                Collections.unmodifiableMap(frozenSourceStubs),
+                Collections.unmodifiableMap(frozenParentIds),
+                Collections.unmodifiableMap(ancestorsByNodeId));
+    }
+
     public static final class UploadContext {
         public final long rootValueId;
         public final long rootNodeId;
@@ -618,6 +862,7 @@ public class ValueService implements ValueServiceInterface {
         public final JqValue rootData;
         final Set<Long> ephemeralNodeIds;
         final Set<Long> evictableNodeIds;
+        public volatile UploadNodeGraph nodeGraph;
         final ConcurrentHashMap<Long, List<InFlightValue>> byNodeId = new ConcurrentHashMap<>();
         final ConcurrentHashMap<Long, InFlightValue> byValueId = new ConcurrentHashMap<>();
         final ConcurrentHashMap<Long, List<Long>> childrenByParentId = new ConcurrentHashMap<>();
@@ -625,7 +870,8 @@ public class ValueService implements ValueServiceInterface {
         volatile boolean invalidated = false;
 
         UploadContext(long rootValueId, long rootNodeId, long folderId, String folderName,
-                      JqValue rootData, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds) {
+                      JqValue rootData, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
+                      UploadNodeGraph nodeGraph) {
             this.rootValueId = rootValueId;
             this.rootNodeId = rootNodeId;
             this.folderId = folderId;
@@ -633,6 +879,7 @@ public class ValueService implements ValueServiceInterface {
             this.rootData = rootData;
             this.ephemeralNodeIds = ephemeralNodeIds;
             this.evictableNodeIds = evictableNodeIds;
+            this.nodeGraph = nodeGraph;
             String rootPath = rootNodeId + "=0,";
             InFlightValue rootVal = new InFlightValue(rootValueId, 0, rootNodeId, rootData, new long[0], false, rootPath);
             byValueId.put(rootValueId, rootVal);
@@ -916,6 +1163,12 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
+    public void invalidateInFlightNodeGraphs() {
+        for (UploadContext ctx : inFlightUploads.values()) {
+            ctx.nodeGraph = null;
+        }
+    }
+
     public void clearInFlightUploads() {
         inFlightUploads.clear();
         uploadByValueId.clear();
@@ -923,7 +1176,8 @@ public class ValueService implements ValueServiceInterface {
     }
 
     private record RootCreation(long rootValueId, long rootNodeId, long folderId, String folderName,
-                                List<Work> works, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds) {}
+                                List<Work> works, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
+                                UploadNodeGraph nodeGraph) {}
 
     @SuppressWarnings("unchecked")
     private List<Object[]> queryUploadNodeFlags(long groupId) {
@@ -980,12 +1234,21 @@ public class ValueService implements ValueServiceInterface {
 
             Set<Long> ephemeralNodeIds = Collections.emptySet();
             Set<Long> evictableNodeIds = Collections.emptySet();
+            UploadNodeGraph nodeGraph = null;
             if (works.isEmpty()) {
                 tracking.completed = true;
             } else {
+                nodeGraph = buildUploadNodeGraph(folder);
                 // Pre-compute ancestor node IDs while the Hibernate session is open,
                 // before registering trackers and enqueueing post-commit.
                 for (Work work : works) {
+                    if (nodeGraph != null && work.getActiveNodes().size() == 1) {
+                        Long activeId = work.getActiveNodes().iterator().next().id;
+                        if (activeId != null && nodeGraph.containsNode(activeId)) {
+                            work.setPrecomputedAncestors(nodeGraph.getAncestorNodeIds(activeId));
+                            continue;
+                        }
+                    }
                     work.precomputeAncestors();
                 }
                 List<Object[]> nodeFlags = queryUploadNodeFlags(folder.group.id);
@@ -1000,14 +1263,14 @@ public class ValueService implements ValueServiceInterface {
                 evictableNodeIds = Collections.unmodifiableSet(evict);
             }
             return new RootCreation(newValue.id, folder.group.root.id, folder.id, folder.name,
-                    works, ephemeralNodeIds, evictableNodeIds);
+                    works, ephemeralNodeIds, evictableNodeIds, nodeGraph);
         });
         if (!created.works().isEmpty()) {
             // Register in-flight upload context and tracker strictly AFTER
             // callInNewTransaction commits, before worker threads wake up.
             UploadContext ctx = new UploadContext(
                     created.rootValueId(), created.rootNodeId(), created.folderId(), created.folderName(),
-                    data, created.ephemeralNodeIds(), created.evictableNodeIds());
+                    data, created.ephemeralNodeIds(), created.evictableNodeIds(), created.nodeGraph());
             inFlightUploads.put(created.rootValueId(), ctx);
             uploadByValueId.put(created.rootValueId(), ctx);
             InFlightValue rootVal = ctx.byValueId.get(created.rootValueId());
@@ -1252,12 +1515,53 @@ public class ValueService implements ValueServiceInterface {
     public record GroupRangeValue(long groupId,long domainId,long rangeId, JqValue rangeValue){}
 
 
-    public boolean hasAnyValueForNode(long nodeId) {
+    private boolean queryHasAnyValueForNode(long nodeId) {
         List<?> found = em.createNativeQuery("SELECT 1 FROM value WHERE node_id = :nodeId LIMIT 1")
                 .setFlushMode(FlushModeType.COMMIT)
                 .setParameter("nodeId", nodeId)
                 .getResultList();
         return !found.isEmpty();
+    }
+
+    public boolean hasAnyValueForNode(long nodeId) {
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope == null) {
+            return queryHasAnyValueForNode(nodeId);
+        }
+        Boolean cached = nodeHasAnyValueCache.get(nodeId);
+        if (cached != null) {
+            return cached;
+        }
+        long invEpochBefore;
+        long nodeVerBefore;
+        synchronized (seriesInstallLock) {
+            cached = nodeHasAnyValueCache.get(nodeId);
+            if (cached != null) {
+                return cached;
+            }
+            activeSeriesLoads.incrementAndGet();
+            invEpochBefore = globalSeriesInvalidationEpoch.get();
+            nodeVerBefore = nodeVersionLocked(nodeId);
+        }
+        boolean exists;
+        try {
+            exists = queryHasAnyValueForNode(nodeId);
+        } finally {
+            activeSeriesLoads.decrementAndGet();
+        }
+        boolean canInstall = !db.isSQLite() || globalSeriesCommitCounter.get() == scope.startCommitCounter();
+        if (canInstall) {
+            synchronized (seriesInstallLock) {
+                if (globalSeriesInvalidationEpoch.get() == invEpochBefore
+                        && nodeVersionLocked(nodeId) == nodeVerBefore) {
+                    if (nodeHasAnyValueCache.size() >= NODE_HAS_VALUE_CACHE_MAX_ENTRIES) {
+                        nodeHasAnyValueCache.clear();
+                    }
+                    nodeHasAnyValueCache.put(nodeId, exists);
+                }
+            }
+        }
+        return exists;
     }
 
     /**
@@ -1669,11 +1973,12 @@ public class ValueService implements ValueServiceInterface {
             long rangeNodeId, long domainNodeId, JqValue domainValue,
             long fingerprintId, JqValue fingerprintValue, long groupNodeId,
             int before, int after) {
-        Long scopeStartCommit = workSeriesScopeStartEpoch.get();
-        if (scopeStartCommit == null || domainValue == null || fingerprintValue == null) {
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope == null || domainValue == null || fingerprintValue == null) {
             return getRangeValueForDistinctDomainValues(
                     rangeNodeId, domainNodeId, domainValue, fingerprintId, fingerprintValue, groupNodeId, before, after);
         }
+        long scopeStartCommit = scope.startCommitCounter();
         SeriesKey key = new SeriesKey(rangeNodeId, domainNodeId, fingerprintId, fingerprintValue, groupNodeId);
         CachedSeries cached = seriesCache.get(key);
         if (cached != null) {
@@ -2707,13 +3012,22 @@ public class ValueService implements ValueServiceInterface {
         if (below == null) {
             return null;
         }
-        below.add(groupNodeId);
-        return below;
+        Set<Long> result = new HashSet<>(below.size() + 1);
+        result.addAll(below);
+        result.add(groupNodeId);
+        return result;
     }
 
     private Set<Long> computeAllowedNodeIds(Long rootNodeId, Collection<Long> targetNodeIds) {
         if (rootNodeId == null || targetNodeIds == null || targetNodeIds.isEmpty()) {
             return null;
+        }
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope != null && scope.uploadCtx() != null) {
+            UploadNodeGraph graph = scope.uploadCtx().nodeGraph;
+            if (graph != null && graph.containsNode(rootNodeId) && graph.containsAllNodes(targetNodeIds)) {
+                return graph.computeAllowedNodeIds(rootNodeId, targetNodeIds);
+            }
         }
         Set<Long> allowed = new HashSet<>();
         for (Long targetId : targetNodeIds) {

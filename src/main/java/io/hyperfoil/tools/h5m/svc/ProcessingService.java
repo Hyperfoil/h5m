@@ -458,6 +458,7 @@ public class ProcessingService implements ProcessingServiceInterface {
      * @throws IllegalArgumentException if the node is not found or has no group
      */
     public Processing recalculateNode(long nodeId){
+        valueService.invalidateInFlightNodeGraphs();
         return workService.callInNewTransaction(() -> {
             NodeEntity targetNode = NodeEntity.findById(nodeId);
             if(targetNode == null){

@@ -90,6 +90,15 @@ public class Work implements Runnable, Comparable<Work>{
     }
     public List<Long> getSourceValueIds(){return sourceValueIds;}
 
+    public Set<Long> getAncestorNodeIds() {
+        return ancestorNodeIds;
+    }
+
+    public void setPrecomputedAncestors(Set<Long> ancestorIds) {
+        this.singleActiveNodeId = extractSingleActiveNodeId(activeNodes);
+        this.ancestorNodeIds = ancestorIds;
+    }
+
     /**
      * Pre-computes the transitive ancestor node IDs for all active nodes.
      * Must be called while the Hibernate session is open (sources are lazy).
@@ -259,7 +268,7 @@ public class Work implements Runnable, Comparable<Work>{
     }
 
     @Override public void run() {
-        CDI.current().select(WorkService.class).get().execute(this);
+        CDI.current().select(WorkService.class).get().executeFromWorker(this);
     }
 
     public void releaseReferences() {
