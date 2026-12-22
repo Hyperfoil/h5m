@@ -582,13 +582,68 @@ public class ProxyJqMutationTest {
             assertEquals(List.of("keep", "existing", "rows", "added"), keys);
 
             JqObject res = (JqObject) out.get("result");
+            assertFalse(res.isArrayBacked(),
+                    "Mutated tape-backed object should preserve tape backing via JqObject.withOverlay()");
             assertEquals(99L, res.get("existing").asLong(0));
             assertEquals("fresh", res.get("added").asString(""));
             assertFalse(res.has("drop"));
             assertEquals(origKeep, res.get("keep"), "Untouched nested tape-backed child should keep its value");
             JqArray rows = (JqArray) res.get("rows");
-            assertEquals(0L, ((JqObject) rows.get(0)).get("elapsed").asLong(-1));
-            assertEquals(100L, ((JqObject) rows.get(1)).get("elapsed").asLong(-1));
+            JqObject row0 = (JqObject) rows.get(0);
+            JqObject row1 = (JqObject) rows.get(1);
+            assertFalse(row0.isArrayBacked(),
+                    "Mutated tape-backed array element should preserve tape backing via JqObject.withOverlay()");
+            assertEquals(0L, row0.get("elapsed").asLong(-1));
+            assertEquals(100L, row1.get("elapsed").asLong(-1));
+
+            // Verify serialized bytes match eager JqObject semantics
+            String serialized = new String(JqValues.serializeToBytes(res), java.nio.charset.StandardCharsets.UTF_8);
+            JqObject reparsed = (JqObject) JqValues.parse(serialized);
+            assertEquals(res, reparsed);
+            assertEquals("{\"keep\":{\"nested\":7},\"existing\":99,\"rows\":[{\"Time\":\"t0\",\"val\":10,\"elapsed\":0},{\"Time\":\"t1\",\"val\":20,\"elapsed\":100}],\"added\":\"fresh\"}",
+                    serialized);
+        });
+    }
+
+    @Test
+    public void tape_backed_read_only_child_and_put_then_read_object_preserved() {
+        byte[] jsonBytes = """
+                {
+                    "meta": {"uuid": "u-42", "deep": {"a": 1}},
+                    "unchanged": {"x": 10},
+                    "target": {"score": 5}
+                }
+                """.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        JqObject input = (JqObject) JqValues.parseDocument(jsonBytes).toLazyJqValue();
+
+        // Read meta.uuid (caches meta in readProxies, not dirty), mutate target.score (dirty in readProxies),
+        // put a brand-new object via putMember and then read a field off it (must NOT be dropped!).
+        String js = """
+                (function(value) {
+                    const id = value.meta.uuid;
+                    value.target.score = 99;
+                    value.injected = { tag: id, count: 1 };
+                    const readBack = value.injected.tag;
+                    value.injected.count = 2;
+                    value.readOnlyInjected = { note: readBack };
+                    const check = value.readOnlyInjected.note;
+                    return { check: check, root: value };
+                })(value)
+                """;
+
+        evalAndAssertJq(js, "value", input, converted -> {
+            JqObject out = (JqObject) converted;
+            assertEquals("u-42", out.get("check").asString(""));
+            JqObject root = (JqObject) out.get("root");
+            assertFalse(root.isArrayBacked(), "Root tape-backed object should stay tape-backed via withOverlay()");
+            assertEquals("u-42", ((JqObject) root.get("meta")).get("uuid").asString(""));
+            assertEquals(10L, ((JqObject) root.get("unchanged")).get("x").asLong(0));
+            assertEquals(99L, ((JqObject) root.get("target")).get("score").asLong(0));
+            assertEquals(2L, ((JqObject) root.get("injected")).get("count").asLong(0));
+            assertEquals("u-42", ((JqObject) root.get("readOnlyInjected")).get("note").asString(""));
+
+            String serialized = new String(JqValues.serializeToBytes(root), java.nio.charset.StandardCharsets.UTF_8);
+            assertEquals(root, JqValues.parse(serialized));
         });
     }
 }

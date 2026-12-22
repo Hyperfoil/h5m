@@ -10,6 +10,7 @@ import org.graalvm.polyglot.proxy.ProxyExecutable;
 import org.graalvm.polyglot.proxy.ProxyObject;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -42,9 +43,13 @@ public class ProxyJqObject implements ProxyObject {
     }
 
     private final JqObject original;
-    // Overlay for mutations and cached child proxies.
-    // Lazy-initialized on first mutation or child proxy creation.
+    // Direct mutations from putMember (JqValue, or wrapped ProxyJqObject/ProxyJqArray
+    // when later read back via getMember). Lazy-initialized on first putMember.
     private Map<String, Object> overlay;
+    // Read-only cache of child proxies created when reading original.get(key),
+    // kept separate from overlay so untouched children stay on the base tape
+    // without being passed to JqObject.withOverlay().
+    private Map<String, Object> readProxies;
     // Keys removed via removeMember. Lazy-initialized.
     private Set<String> removed;
     // Tracks whether this object itself was mutated (putMember/removeMember).
@@ -62,8 +67,8 @@ public class ProxyJqObject implements ProxyObject {
         if (mutated) {
             return true;
         }
-        if (overlay != null) {
-            for (Object val : overlay.values()) {
+        if (readProxies != null) {
+            for (Object val : readProxies.values()) {
                 if (val instanceof ProxyJqObject pObj && pObj.isDirty()) {
                     return true;
                 }
@@ -78,76 +83,47 @@ public class ProxyJqObject implements ProxyObject {
     /**
      * Returns the current state as a JqObject, merging any mutations
      * from the overlay (including nested proxy mutations) with the original.
-     * Returns the original JqObject directly (preserving jjq tape backing)
-     * if neither this proxy nor any cached child proxy was mutated.
+     * Returns the original JqObject directly if neither this proxy nor any
+     * cached child proxy was mutated. When mutated, delegates to
+     * {@link JqObject#withOverlay} so tape-backed objects preserve their
+     * underlying {@code JqDocument} tape without materializing or interning
+     * untouched fields.
      */
     public JqObject getJqObject() {
         if (!isDirty()) {
             return original;
         }
-        int origSize = original.size();
-        int maxSize = origSize + (overlay != null ? overlay.size() : 0);
-        String[] keys = new String[maxSize];
-        JqValue[] values = new JqValue[maxSize];
-        int pos = 0;
-        int matchedOverlay = 0;
-        // Single indexed pass over original — avoids original.has() linear scans on
-        // tape-backed JqObject instances, keys() Set allocation, and Builder resizing.
-        for (int i = 0; i < origSize; i++) {
-            String key = original.keyAt(i);
-            if (removed != null && removed.contains(key)) {
-                continue;
-            }
-            keys[pos] = key;
-            Object ov = overlay != null ? overlay.get(key) : null;
-            if (ov != null) {
-                matchedOverlay++;
-                values[pos] = resolveOverlayValue(ov);
-            } else {
-                values[pos] = original.valueAt(i);
-            }
-            pos++;
-        }
-        // Add any keys that only exist in the overlay (new fields added by JS)
-        if (overlay != null && matchedOverlay < overlay.size()) {
-            if (matchedOverlay == 0) {
-                // None of the overlay keys matched original — all are new fields
-                for (Map.Entry<String, Object> entry : overlay.entrySet()) {
-                    keys[pos] = entry.getKey();
-                    values[pos] = resolveOverlayValue(entry.getValue());
-                    pos++;
-                }
-            } else {
-                int origWritten = pos;
-                Set<String> writtenKeys = null;
-                if (origWritten > 32) {
-                    writtenKeys = new HashSet<>(origWritten * 2);
-                    for (int j = 0; j < origWritten; j++) {
-                        writtenKeys.add(keys[j]);
+        int maxUpdates = (overlay != null ? overlay.size() : 0)
+                + (readProxies != null ? readProxies.size() : 0);
+        String[] updKeys = maxUpdates > 0 ? new String[maxUpdates] : null;
+        JqValue[] updVals = maxUpdates > 0 ? new JqValue[maxUpdates] : null;
+        int updCount = 0;
+        if (readProxies != null) {
+            for (Map.Entry<String, Object> entry : readProxies.entrySet()) {
+                Object val = entry.getValue();
+                if (val instanceof ProxyJqObject pObj) {
+                    if (pObj.isDirty()) {
+                        updKeys[updCount] = JqValues.internFieldName(entry.getKey());
+                        updVals[updCount] = pObj.getJqObject();
+                        updCount++;
                     }
-                }
-                for (Map.Entry<String, Object> entry : overlay.entrySet()) {
-                    String key = entry.getKey();
-                    boolean inOriginal = false;
-                    if (writtenKeys != null) {
-                        inOriginal = writtenKeys.contains(key);
-                    } else {
-                        for (int j = 0; j < origWritten; j++) {
-                            if (keys[j] == key || keys[j].equals(key)) {
-                                inOriginal = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (!inOriginal) {
-                        keys[pos] = key;
-                        values[pos] = resolveOverlayValue(entry.getValue());
-                        pos++;
+                } else if (val instanceof ProxyJqArray pArr) {
+                    if (pArr.isDirty()) {
+                        updKeys[updCount] = JqValues.internFieldName(entry.getKey());
+                        updVals[updCount] = pArr.getJqArray();
+                        updCount++;
                     }
                 }
             }
         }
-        return JqObject.ofArrays(keys, values, pos);
+        if (overlay != null) {
+            for (Map.Entry<String, Object> entry : overlay.entrySet()) {
+                updKeys[updCount] = entry.getKey();
+                updVals[updCount] = resolveOverlayValue(entry.getValue());
+                updCount++;
+            }
+        }
+        return original.withOverlay(updKeys, updVals, updCount, removed);
     }
 
     /**
@@ -172,37 +148,40 @@ public class ProxyJqObject implements ProxyObject {
         if (removed != null && removed.contains(key)) {
             return null;
         }
-        // Check overlay first (cached child proxies and putMember values)
+        // Check direct mutations first (putMember values and their wrapped proxies)
         if (overlay != null && overlay.containsKey(key)) {
             Object cached = overlay.get(key);
             if (cached instanceof ProxyJqObject || cached instanceof ProxyJqArray) {
                 return cached;
             }
-            // It's a JqValue from putMember — convert to proxy/primitive
+            // It's a JqValue from putMember — convert to proxy/primitive and keep in overlay
             if (cached instanceof JqValue jqValue) {
-                return wrapAndCache(key, jqValue);
+                Object wrapped = Util.convertFromJq(jqValue);
+                if (wrapped instanceof ProxyJqObject || wrapped instanceof ProxyJqArray) {
+                    overlay.put(key, wrapped);
+                }
+                return wrapped;
             }
             return cached;
+        }
+        // Check cached read-only child proxies from original
+        if (readProxies != null) {
+            Object cached = readProxies.get(key);
+            if (cached != null) {
+                return cached;
+            }
         }
 
         JqValue value = original.get(key);
         if (value == null || value.isNull()) {
             return null;
         }
-        return wrapAndCache(key, value);
-    }
-
-    /**
-     * Wrap a JqValue for GraalVM and cache it in the overlay if it's a
-     * proxy type (object/array) so nested mutations are visible.
-     */
-    private Object wrapAndCache(String key, JqValue value) {
         Object wrapped = Util.convertFromJq(value);
         if (wrapped instanceof ProxyJqObject || wrapped instanceof ProxyJqArray) {
-            if (overlay == null) {
-                overlay = new LinkedHashMap<>();
+            if (readProxies == null) {
+                readProxies = new HashMap<>();
             }
-            overlay.put(key, wrapped);
+            readProxies.put(key, wrapped);
         }
         return wrapped;
     }
@@ -241,7 +220,9 @@ public class ProxyJqObject implements ProxyObject {
         if (removed != null && removed.contains(key)) {
             return false;
         }
-        return (overlay != null && overlay.containsKey(key)) || original.has(key);
+        return (overlay != null && overlay.containsKey(key))
+                || (readProxies != null && readProxies.containsKey(key))
+                || original.has(key);
     }
 
     @Override
@@ -249,13 +230,18 @@ public class ProxyJqObject implements ProxyObject {
         if (overlay == null) {
             overlay = new LinkedHashMap<>();
         }
+        String internedKey = JqValues.internFieldName(key);
         // If this key was previously removed, un-remove it
         if (removed != null) {
-            removed.remove(key);
+            removed.remove(internedKey);
+        }
+        // Keep readProxies strictly disjoint from overlay
+        if (readProxies != null) {
+            readProxies.remove(internedKey);
         }
         mutated = true;
         JqValue jqValue = Util.convertToJqValue(value);
-        overlay.put(JqValues.internFieldName(key), jqValue != null ? jqValue : JqNull.NULL);
+        overlay.put(internedKey, jqValue != null ? jqValue : JqNull.NULL);
     }
 
     @Override
@@ -266,9 +252,12 @@ public class ProxyJqObject implements ProxyObject {
                 removed = new HashSet<>();
             }
             removed.add(key);
-            // Also remove from overlay if present
+            // Also remove from overlay and readProxies if present
             if (overlay != null) {
                 overlay.remove(key);
+            }
+            if (readProxies != null) {
+                readProxies.remove(key);
             }
             mutated = true;
         }
