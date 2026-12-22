@@ -61,7 +61,7 @@
         <lib.antlr>4.13.2</lib.antlr>
         <lib.jdbi>3.41.3</lib.jdbi>
         <lib.jhunter>0.1.0</lib.jhunter>
-        <lib.jjq>0.3.1-SNAPSHOT</lib.jjq>
+        <lib.jjq>0.3.1</lib.jjq>
         <lib.jmh>1.37</lib.jmh>
         <lib.mapstruct>1.6.3</lib.mapstruct>
         <lib.math3>3.6.1</lib.math3>
@@ -804,6 +804,47 @@
                                 </configuration>
                             </execution>
                         </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <profile>
+            <!-- Opt-in JDK 27+ Vector API acceleration via jjq-vector (not compatible
+                 with GraalVM native image or JDK < 27). Combine with cli or web:
+                 mvn package -Pcli,vector -Dh5m.cli.native=false
+                 mvn test -Pweb,vector
+                 At runtime pass the add-modules jdk.incubator.vector JVM flag. -->
+            <id>vector</id>
+            <activation>
+                <property>
+                    <name>vector</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.hyperfoil.tools</groupId>
+                    <artifactId>jjq-vector</artifactId>
+                    <version>${lib.jjq}</version>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <version>${build.maven-failsafe-plugin}</version>
+                        <configuration>
+                            <argLine>@{argLine} --add-modules jdk.incubator.vector</argLine>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <version>${build.maven-surefire-plugin}</version>
+                        <configuration>
+                            <argLine>@{argLine} --add-modules jdk.incubator.vector</argLine>
+                        </configuration>
                     </plugin>
                 </plugins>
             </build>
