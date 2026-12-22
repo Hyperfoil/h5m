@@ -854,7 +854,7 @@ public class VerifyLegacy implements Command<H5mCommandInvocation> {
         List<Object[]> h5mValues = em.createNativeQuery("""
                 WITH RECURSIVE descendants(vid) AS (
                     SELECT ve.child_id FROM value_edge ve WHERE ve.parent_id = ?
-                    UNION ALL
+                    UNION
                     SELECT ve.child_id FROM value_edge ve JOIN descendants d ON ve.parent_id = d.vid
                 )
                 SELECT n.name, v.idx, %s

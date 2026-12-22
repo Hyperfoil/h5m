@@ -6,11 +6,13 @@ import jakarta.validation.constraints.NotNull;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
 
 import java.util.List;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 /**
  * Configuration for the GitHub issue notification plugin
  */
 @Schema(description = "Configuration for the GitHub issue notification plugin")
+@JqMapped
 public record GitHubIssueConfig(
         NotificationMethod method,
         @NotBlank String owner,

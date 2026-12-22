@@ -22,7 +22,9 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -138,7 +140,7 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                 }
                 connection.setAutoCommit(false);
                 try (PreparedStatement ps = connection.prepareStatement(runQuery)) {
-                    ps.setFetchSize(5);
+                    ps.setFetchSize(batch > 0 ? Math.max(5, batch) : 5);
                     ps.setLong(1, testId);
                     if (limit > 0) ps.setInt(2, limit);
                     if (offset > 0) {
@@ -150,41 +152,60 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                     }
                     int count = 0;
                     int batchCount = 0;
-                    List<Long> batchUploadIds = new ArrayList<>();
+                    int completedSinceReport = 0;
+                    long windowStart = System.currentTimeMillis();
+                    Deque<Long> inFlight = new ArrayDeque<>();
                     try (ResultSet rs = ps.executeQuery()) {
                         while (rs.next()) {
                             if (Thread.interrupted()) throw new InterruptedException("Import interrupted");
                             Long id = rs.getLong(1);
                             invocation.println(name + " " + id);
-                            // Parse directly from bytes — avoids UTF-8→char decoding,
-                            // StringBuilder doubling, and String copy that the previous
-                            // getCharacterStream() path required.
+                            // Parse into a flat JqDocument tape and wrap lazily — avoids
+                            // eager per-node Java object allocation for untouched subtrees
+                            // and enables direct tape-to-bytes serialization on persist.
                             byte[] bytes = rs.getBytes("data");
-                            JqValue data = JqValues.parse(bytes);
-                            batchUploadIds.add(valueService.createRootValue(folder.id(), data));
+                            JqValue data = JqValues.parseDocument(bytes).toLazyJqValue();
+                            if (batch > 0 && !pause && inFlight.size() >= batch) {
+                                // Sliding-window pipelining: fetch and parse the next run
+                                // on this thread while workers process the in-flight window,
+                                // then wait only for the oldest upload before submitting it.
+                                processingService.awaitIngestion(inFlight.removeFirst(), 10, TimeUnit.MINUTES);
+                                completedSinceReport++;
+                                if (completedSinceReport >= batch) {
+                                    long now = System.currentTimeMillis();
+                                    invocation.println(String.format("batch complete in %.1fs", (now - windowStart) / 1000.0));
+                                    windowStart = now;
+                                    completedSinceReport = 0;
+                                }
+                            }
+                            inFlight.addLast(valueService.createRootValue(folder.id(), data));
                             count++;
                             batchCount++;
-                            if (batch > 0 && batchCount >= batch) {
+                            if (batch > 0 && pause && batchCount >= batch) {
                                 long batchStart = System.currentTimeMillis();
                                 invocation.println("waiting for batch of " + batchCount + " to complete");
-                                for (long uid : batchUploadIds) {
-                                    processingService.awaitIngestion(uid, 10, TimeUnit.MINUTES);
+                                while (!inFlight.isEmpty()) {
+                                    processingService.awaitIngestion(inFlight.removeFirst(), 10, TimeUnit.MINUTES);
                                 }
                                 invocation.println(String.format("batch complete in %.1fs", (System.currentTimeMillis() - batchStart) / 1000.0));
-                                batchUploadIds.clear();
-                                if (pause) {
-                                    invocation.getShell().readLine(new Prompt("Press Enter to continue..."));
-                                }
+                                invocation.getShell().readLine(new Prompt("Press Enter to continue..."));
                                 batchCount = 0;
                             }
                         }
                     }
                     // Wait for any remaining uploads
-                    if (!batchUploadIds.isEmpty()) {
+                    if (!inFlight.isEmpty()) {
                         long finalStart = System.currentTimeMillis();
-                        invocation.println("waiting for final " + batchUploadIds.size() + " uploads to complete");
-                        for (long uid : batchUploadIds) {
-                            processingService.awaitIngestion(uid, 10, TimeUnit.MINUTES);
+                        invocation.println("waiting for final " + inFlight.size() + " uploads to complete");
+                        while (!inFlight.isEmpty()) {
+                            processingService.awaitIngestion(inFlight.removeFirst(), 10, TimeUnit.MINUTES);
+                            completedSinceReport++;
+                            if (batch > 0 && !pause && completedSinceReport >= batch) {
+                                long now = System.currentTimeMillis();
+                                invocation.println(String.format("batch complete in %.1fs", (now - windowStart) / 1000.0));
+                                windowStart = now;
+                                completedSinceReport = 0;
+                            }
                         }
                         invocation.println(String.format("final batch complete in %.1fs", (System.currentTimeMillis() - finalStart) / 1000.0));
                     }

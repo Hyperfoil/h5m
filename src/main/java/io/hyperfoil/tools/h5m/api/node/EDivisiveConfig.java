@@ -5,6 +5,7 @@ import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.Positive;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 /**
  * Configuration for the E-Divisive (Hunter) change detection algorithm.
@@ -33,6 +34,7 @@ import org.eclipse.microprofile.openapi.annotations.media.Schema;
  * @param fingerprintFilter optional jq filter to select specific fingerprint values
  */
 @Schema(description = "Configuration for the E-Divisive (Hunter) change detection algorithm")
+@JqMapped
 public record EDivisiveConfig(
         @Min(3) int windowLen,
         @DecimalMin("0") @DecimalMax("1") double maxPvalue,

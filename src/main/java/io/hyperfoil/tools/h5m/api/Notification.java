@@ -3,6 +3,7 @@ package io.hyperfoil.tools.h5m.api;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
 
 import java.time.LocalDateTime;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 /**
  * A sent notification (a notification log).
@@ -10,6 +11,7 @@ import java.time.LocalDateTime;
  * The api counterpart of the notification entity.
  */
 @Schema(description = "A sent notification (log entry)")
+@JqMapped
 public record Notification(
         @Schema(description = "Log entry ID") Long id,
         @Schema(description = "Folder ID") Long folderId,

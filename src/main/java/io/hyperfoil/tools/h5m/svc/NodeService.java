@@ -26,16 +26,20 @@ import io.hyperfoil.tools.h5m.pasted.ProxyJqObject;
 import io.hyperfoil.tools.h5m.pasted.Util;
 import io.hyperfoil.tools.yaup.HashedLists;
 import io.quarkus.logging.Log;
+import jakarta.annotation.PreDestroy;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.FlushModeType;
 import jakarta.transaction.Transactional;
 import org.apache.commons.math3.stat.descriptive.SummaryStatistics;
 import org.graalvm.polyglot.Context;
 import org.graalvm.polyglot.Engine;
 import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.proxy.ProxyExecutable;
+import org.hibernate.Hibernate;
 import org.hibernate.Session;
+import org.hibernate.SessionFactory;
 
 import io.hyperfoil.tools.jjq.JqProgram;
 
@@ -63,6 +67,89 @@ public class NodeService implements NodeServiceInterface {
     private static final Engine JS_ENGINE = Engine.newBuilder("js")
             .option("engine.WarnInterpreterOnly", "false")
             .build();
+
+    private record FingerprintFilterKey(String filter, JqValue namedFingerprint) {}
+    private record FpDomainKey(JqValue fingerprint, JqValue domain) {}
+
+    private static final int FINGERPRINT_FILTER_CACHE_MAX = 4096;
+    private static final int MAX_COMPILED_JS_OPS = 512;
+    private final ConcurrentHashMap<FingerprintFilterKey, Boolean> fingerprintFilterCache = new ConcurrentHashMap<>();
+
+    // Per-thread reusable GraalJS context shared by calculateJsValues and
+    // evaluateFingerprintFilter, avoiding per-call Context initialization and
+    // re-parsing of node JS operations on every invocation.
+    private static final class JsEvalContext {
+        final Context context;
+        final Map<String, org.graalvm.polyglot.Value> compiledOps = new HashMap<>();
+        final Map<String, org.graalvm.polyglot.Value> compiledFilters = new HashMap<>();
+
+        JsEvalContext() {
+            this.context = Context.newBuilder("js")
+                    .engine(JS_ENGINE)
+                    .allowExperimentalOptions(true)
+                    .option("js.foreign-object-prototype", "true")
+                    .option("js.global-property", "true")
+                    .timeZone(java.time.ZoneId.of("UTC"))
+                    .build();
+            this.context.enter();
+            try {
+                this.context.getBindings("js").putMember("isInstanceLike", new ProxyJqObject.InstanceCheck());
+                this.context.eval("js",
+                        """
+                        Object.defineProperty(Object,Symbol.hasInstance, {
+                          value: function myinstanceof(obj) {
+                            return isInstanceLike(obj);
+                          }
+                        });
+                        """);
+            } finally {
+                this.context.leave();
+            }
+        }
+
+        org.graalvm.polyglot.Value compileOp(String operation) {
+            org.graalvm.polyglot.Value fn = compiledOps.get(operation);
+            if (fn == null) {
+                if (compiledOps.size() >= MAX_COMPILED_JS_OPS) {
+                    compiledOps.clear();
+                }
+                fn = context.eval("js", "(function() {\nconst __func = " + operation + ";\nreturn __func;\n})()");
+                compiledOps.put(operation, fn);
+            }
+            return fn;
+        }
+
+        org.graalvm.polyglot.Value compileFilter(String filter) {
+            org.graalvm.polyglot.Value fn = compiledFilters.get(filter);
+            if (fn == null) {
+                if (compiledFilters.size() >= MAX_COMPILED_JS_OPS) {
+                    compiledFilters.clear();
+                }
+                fn = context.eval("js", "(__fp) => !!(( " + filter + " )(__fp))");
+                compiledFilters.put(filter, fn);
+            }
+            return fn;
+        }
+    }
+
+    private final Set<JsEvalContext> allJsContexts = ConcurrentHashMap.newKeySet();
+    private final ThreadLocal<JsEvalContext> jsContext = ThreadLocal.withInitial(() -> {
+        JsEvalContext jc = new JsEvalContext();
+        allJsContexts.add(jc);
+        return jc;
+    });
+
+    @PreDestroy
+    void closeJsContexts() {
+        for (JsEvalContext jc : allJsContexts) {
+            try {
+                jc.context.close();
+            } catch (Exception ignored) {
+            }
+        }
+        allJsContexts.clear();
+        fingerprintFilterCache.clear();
+    }
 
     private static JqProgram compileJq(String filter) {
         return JQ_CACHE.computeIfAbsent(filter, JqProgram::compile);
@@ -93,6 +180,7 @@ public class NodeService implements NodeServiceInterface {
         if(!node.isPersistent()){
             node.id = null;
             em.persist(node);
+            valueService.invalidateInFlightNodeGraphs();
         }
         return node;
     }
@@ -112,6 +200,7 @@ public class NodeService implements NodeServiceInterface {
             node.sources.add(node.group.root);
         }
         em.persist(node);
+        valueService.invalidateInFlightNodeGraphs();
         return apiMapper.toNode(node, new CycleAvoidingContext());
     }
 
@@ -130,6 +219,7 @@ public class NodeService implements NodeServiceInterface {
         node.sources = NodeEntity.findByIds(sources);
 
         em.persist(node);
+        valueService.invalidateInFlightNodeGraphs();
         return apiMapper.toNode(node, new CycleAvoidingContext());
     }
 
@@ -190,6 +280,7 @@ public class NodeService implements NodeServiceInterface {
                 }
             }
             em.merge(node);
+            valueService.invalidateInFlightNodeGraphs();
         }
         return node.id;
     }
@@ -257,10 +348,27 @@ public class NodeService implements NodeServiceInterface {
 
     @Transactional
     public List<NodeEntity> getDependentNodes(NodeEntity n){
-        return em.createQuery(
-                "SELECT DISTINCT n FROM node n LEFT JOIN FETCH n.sources JOIN n.sources s WHERE s.id = :sourceId",
-                NodeEntity.class
-        ).setParameter("sourceId", n.id).getResultList();
+        List<Long> ids = em.createQuery(
+                "SELECT DISTINCT n.id FROM node n JOIN n.sources s WHERE s.id = :sourceId",
+                Long.class
+        ).setFlushMode(FlushModeType.COMMIT)
+         .setParameter("sourceId", n.id)
+         .setHint("org.hibernate.cacheable", true)
+         .getResultList();
+        if (ids.isEmpty()) {
+            return List.of();
+        }
+        List<NodeEntity> dependents = em.unwrap(Session.class)
+                .findMultiple(NodeEntity.class, ids)
+                .stream()
+                .filter(Objects::nonNull)
+                .toList();
+        // Initialize cached NodeEntity.sources collections from 2LC so callers
+        // have the same eager-sources guarantee as LEFT JOIN FETCH.
+        for (NodeEntity dep : dependents) {
+            Hibernate.initialize(dep.sources);
+        }
+        return dependents;
     }
 
     @Transactional
@@ -297,6 +405,11 @@ public class NodeService implements NodeServiceInterface {
             em.flush();
             em.clear();
             NodeEntity.deleteById(nodeId);
+            // Evict cached NodeEntity.sources collections and query cache since native SQL modified node_edge
+            org.hibernate.Cache hibernateCache = em.getEntityManagerFactory().unwrap(SessionFactory.class).getCache();
+            hibernateCache.evictCollectionData(NodeEntity.class.getName() + ".sources");
+            hibernateCache.evictDefaultQueryRegion();
+            valueService.invalidateInFlightNodeGraphs();
         }
     }
 
@@ -317,8 +430,20 @@ public class NodeService implements NodeServiceInterface {
      */
     public List<Map<Long, ValueEntity>> calculateSourceValuePermutations(NodeEntity node, ValueEntity root) {
         List<Map<Long, ValueEntity>> rtrn = new ArrayList<>();
-        // Batch-fetch descendant values for all source nodes in a single query instead of N separate queries
-        Map<Long, List<ValueEntity>> descendantsByNode = valueService.getDescendantValuesByNodes(root, node.sources);
+        // Skip querying value_edge for sources that are the root node itself —
+        // root is never a descendant of itself, so it always resolves to List.of(root).
+        Long rootNodeId = root.node != null ? root.node.getId() : null;
+        List<NodeEntity> nonRootSources = new ArrayList<>(node.sources.size());
+        for (int i = 0, size = node.sources.size(); i < size; i++) {
+            NodeEntity source = node.sources.get(i);
+            if (!(source instanceof RootNode && Objects.equals(source.getId(), rootNodeId))) {
+                nonRootSources.add(source);
+            }
+        }
+        // Batch-fetch descendant values for all non-root source nodes in a single query instead of N separate queries
+        Map<Long, List<ValueEntity>> descendantsByNode = nonRootSources.isEmpty()
+                ? Collections.emptyMap()
+                : valueService.getDescendantValuesByNodes(root, nonRootSources);
         Map<Long,List<ValueEntity>> nodeValues = new LinkedHashMap<>();
         for (int i = 0, size = node.sources.size(); i < size; i++) {
             NodeEntity source = node.sources.get(i);
@@ -470,7 +595,6 @@ public class NodeService implements NodeServiceInterface {
             default:
                 System.err.println("calculateValues unknown node type: " + node.type());
         }
-        rtrn.forEach(ValueEntity::getPath);//forcing entities to be loaded is so dirty
         return rtrn;
     }
 
@@ -498,9 +622,27 @@ public class NodeService implements NodeServiceInterface {
             NodeEntity groupBy = NodeEntity.findById(relDiff.getGroupByNode().getId());
 
             List<ValueEntity> groupByValues = root.node.equals(groupBy)?List.of(root) : valueService.getDescendantValues(root,groupBy);
+            // If none of this upload's groupBy values produced a value for the range node,
+            // this upload adds no new datapoints for this RelativeDifference node.
+            if (groupByValues.isEmpty()
+                    || (relDiff.getRangeNode() != null && !valueService.hasDescendantValue(groupByValues, relDiff.getRangeNode()))) {
+                return rtrn;
+            }
+            // Batch-fetch fingerprint and domain descendants for all groupByValues
+            // in one CTE query instead of 2 * groupByValues.size() separate queries.
+            NodeEntity fpNode = relDiff.getFingerprintNode();
+            NodeEntity domainNode = relDiff.getDomainNode();
+            List<NodeEntity> batchTargets = domainNode != null ? List.of(fpNode, domainNode) : List.of(fpNode);
+            Map<Long, Map<Long, List<ValueEntity>>> descendantsByGroup =
+                    valueService.getDescendantsByParentAndNodes(groupByValues, batchTargets);
+            Set<FpDomainKey> evaluatedFpDomains = new HashSet<>();
+            Set<JqValue> evaluatedNoDomainFps = new HashSet<>();
 
             for(ValueEntity groupByValue : groupByValues){
-                List<ValueEntity> fingerprintValues = valueService.getDescendantValues(groupByValue,relDiff.getFingerprintNode());
+                Map<Long, List<ValueEntity>> groupDescendants =
+                        descendantsByGroup.getOrDefault(groupByValue.id, Collections.emptyMap());
+                List<ValueEntity> fingerprintValues =
+                        groupDescendants.getOrDefault(fpNode.id, Collections.emptyList());
 
                 if(fingerprintValues.size() > 1 ) {
                     //I think this is an indication of a miss-configured change detection.
@@ -517,11 +659,12 @@ public class NodeService implements NodeServiceInterface {
                     if (fpFilter != null && !evaluateFingerprintFilter(fpFilter, fingerprintValue.data,fingerprintValue.node)) {
                         continue;
                     }
-                    if (relDiff.getDomainNode() != null) {
+                    if (domainNode != null) {
                         // Domain-based ordering: iterate over domain values to find matching ranges.
                         //List<ValueEntity> groupByDomainValues = valueService.getDescendantValues(groupByValue, relDiff.getDomainNode());
                         //only get the domain values that come from this fingerprint
-                        List<ValueEntity> groupByDomainDescendants = valueService.getDescendantValues(groupByValue,relDiff.getDomainNode());
+                        List<ValueEntity> groupByDomainDescendants =
+                                groupDescendants.getOrDefault(domainNode.id, Collections.emptyList());
                         if(groupByDomainDescendants.isEmpty()){
                             Log.warn(relDiff+" groupBy value.id="+groupByValue.id+" does not have a domain value");
                             //this is bad, it means the domain is not a descendant of the groupBy?
@@ -531,10 +674,17 @@ public class NodeService implements NodeServiceInterface {
                             //I think this is an indication the change dection is miss-configured
                             continue;
                         }
-                        HashedLists<JqValue,ValueService.GroupRangeValue> groupRangeValues = valueService.getRangeValueForDistinctDomainValues(
+                        JqValue currentDomainData = groupByDomainDescendants.getFirst().data;
+                        // Multiple datasets in the same upload often share the exact same
+                        // (fingerprint, domain) pair; getRangeValueForDistinctDomainValues
+                        // already aggregates all matching groupBy values for that pair.
+                        if (!evaluatedFpDomains.add(new FpDomainKey(fingerprintValue.data, currentDomainData))) {
+                            continue;
+                        }
+                        HashedLists<JqValue,ValueService.GroupRangeValue> groupRangeValues = valueService.getRangeValueForDistinctDomainValuesCached(
                                 relDiff.getRangeNode().id,
                                 relDiff.getDomainNode().id,
-                                groupByDomainDescendants.getFirst().data,
+                                currentDomainData,
                                 relDiff.getFingerprintNode().id,
                                 fingerprintValue.data,
                                 groupBy.id,
@@ -573,23 +723,29 @@ public class NodeService implements NodeServiceInterface {
                             Log.error("missing range values for domain\n"+relDiff+"\n  range: "+reducedRangeValues+"\n  domain: "+domainValues);
                             continue;//we cannot calculate change detection
                         }
-                        //find previous rd before the current domainValue
-                        HashedLists<JqValue, ValueService.GroupRangeValue> detectionsRangeDomains = relDiff.id!=null ? valueService.getRangeValueForDistinctDomainValues(
-                                relDiff.id,
-                                relDiff.getDomainNode().id,
-                                domainValues.getFirst(),
-                                domainValues.getLast(),
-                                relDiff.getFingerprintNode().id,
-                                fingerprintValue.data,
-                                groupBy.id
-                        ) : new HashedLists<>();//empty if the node is not persisted because of unit testing
 
-                        int domainValueIndex = domainValues.indexOf(groupByDomainDescendants.getFirst().data);
+                        int domainValueIndex = domainValues.indexOf(currentDomainData);
                         //this should be relDiff.getWindow() + minPrevious + 1
                         if(domainValueIndex < 0){
                             Log.warn(relDiff+" missing domain+range for domainValue="+groupByDomainDescendants.getFirst().id+" from groupByValue="+groupByValue.id);
                             continue;//cannot perform change detection for this input
                         }
+                        if (domainValues.size() < relDiff.getWindow() + minPrevious) {
+                            // Insufficient history for any index in the loop; skip detections query
+                            continue;
+                        }
+                        //find previous rd before the current domainValue
+                        HashedLists<JqValue, ValueService.GroupRangeValue> detectionsRangeDomains =
+                                (relDiff.id != null && valueService.hasAnyValueForNode(relDiff.id))
+                                        ? valueService.getRangeValueForDistinctDomainValues(
+                                                relDiff.id,
+                                                relDiff.getDomainNode().id,
+                                                domainValues.getFirst(),
+                                                domainValues.getLast(),
+                                                relDiff.getFingerprintNode().id,
+                                                fingerprintValue.data,
+                                                groupBy.id
+                                        ) : new HashedLists<>();//empty if the node is not persisted because of unit testing
                         for(int i= domainValueIndex; i<domainValues.size(); i++){
                             JqValue domainValue = domainValues.get(i);
                             int startIdx = i - (int)relDiff.getWindow() - (int)minPrevious + 1;// + 1 for 0 based indexing versus counts
@@ -648,6 +804,9 @@ public class NodeService implements NodeServiceInterface {
                             }
                         }
                     } else {
+                        if (!evaluatedNoDomainFps.add(fingerprintValue.data)) {
+                            continue;
+                        }
                         // No domain node — fall back to created_at ordering.
                         // This supports legacy Horreum imports where detection nodes are
                         // created without an explicit domain node (issue #284).
@@ -1215,62 +1374,41 @@ public class NodeService implements NodeServiceInterface {
         }
         List<JqValue> input = JsNode.createParameters(node.operation, namedSourceValues,
                 node.sources.isEmpty() ? sourceValues.size() : node.sources.size());
-        try(Context context = Context.newBuilder("js").engine(JS_ENGINE)
-                .allowExperimentalOptions(true)
-                .option("js.foreign-object-prototype", "true")
-                .option("js.global-property", "true")
-                .timeZone(java.time.ZoneId.of("UTC"))
-                .build()){
-            context.enter();
-            context.getBindings("js").putMember("isInstanceLike", new ProxyJqObject.InstanceCheck());
-            context.eval("js",
-                    """
-                    Object.defineProperty(Object,Symbol.hasInstance, {
-                      value: function myinstanceof(obj) {
-                        return isInstanceLike(obj);
-                      }
-                    });
-                    """);
-            // Bind input parameters as GraalVM proxy objects — JqValue passed directly
-            for(int i=0; i<input.size(); i++) {
-                context.getBindings("js").putMember("__obj" + i, ProxyJq.wrap(input.get(i)));
-            }
-            StringBuilder jsCode = new StringBuilder();
-            jsCode.append("const __func").append(" = ").append(node.operation).append(";").append(System.lineSeparator());
-            jsCode.append("__func(");
-            for(int i=0; i<input.size(); i++) {
-                if(i>0) jsCode.append(", ");
-                jsCode.append("__obj").append(i);
-            }
-            jsCode.append(");");
-            try{
-                org.graalvm.polyglot.Value value = context.eval("js", jsCode);
-                List<org.graalvm.polyglot.Value> resolvedValues = resolvePromiseOrGenerator(value);
-                for(org.graalvm.polyglot.Value resolvedValue : resolvedValues) {
-                    try{
-                        JqValue data = Util.convertToJqValue(resolvedValue);
+        Object[] wrappedArgs = new Object[input.size()];
+        // Bind input parameters as GraalVM proxy objects — JqValue passed directly
+        for (int i = 0; i < input.size(); i++) {
+            wrappedArgs[i] = ProxyJq.wrap(input.get(i));
+        }
+        JsEvalContext jc = jsContext.get();
+        jc.context.enter();
+        try {
+            org.graalvm.polyglot.Value fn = jc.compileOp(node.operation);
+            org.graalvm.polyglot.Value value = fn.execute(wrappedArgs);
+            List<org.graalvm.polyglot.Value> resolvedValues = resolvePromiseOrGenerator(value);
+            for(org.graalvm.polyglot.Value resolvedValue : resolvedValues) {
+                try{
+                    JqValue data = Util.convertToJqValue(resolvedValue);
 
-                        //File valuePath = JqNode.outputPath().resolve(node.name + "." + (startingOrdinal+1)+".jq").toFile();
-                        if(data!=null) {
-                            ValueEntity newValue = new ValueEntity();
-                            newValue.idx = startingOrdinal+rtrn.size()+1;
-                            newValue.node = node;
-                            newValue.data = data;
-                            newValue.sources = node.sources.stream().filter(n->sourceValues.containsKey(n.getId())).map(n -> sourceValues.get(n.getId())).collect(Collectors.toList());
-                            rtrn.add(newValue);
-                        }else{
-                            Log.debugf("null data from value %s from node=%s", resolvedValue, node.name);
-                        }
-                    }catch (PolyglotException pe){
-                        System.err.println("exception jsNode "+node.name+" sourceValues="+sourceValues+"\n"+pe.getMessage());
+                    //File valuePath = JqNode.outputPath().resolve(node.name + "." + (startingOrdinal+1)+".jq").toFile();
+                    if(data!=null) {
+                        ValueEntity newValue = new ValueEntity();
+                        newValue.idx = startingOrdinal+rtrn.size()+1;
+                        newValue.node = node;
+                        newValue.data = data;
+                        newValue.sources = node.sources.stream().filter(n->sourceValues.containsKey(n.getId())).map(n -> sourceValues.get(n.getId())).collect(Collectors.toList());
+                        rtrn.add(newValue);
+                    }else{
+                        Log.debugf("null data from value %s from node=%s", resolvedValue, node.name);
                     }
+                }catch (PolyglotException pe){
+                    System.err.println("exception jsNode "+node.name+" sourceValues="+sourceValues+"\n"+pe.getMessage());
                 }
-            }catch(PolyglotException e){
-                //TODO should the error be surfaced to the user?
-                Log.error("exception jsNode "+node.name+" sourceValues="+sourceValues+"\n"+e.getMessage()+"\n"+e.getSourceLocation());
-            } finally {
-                context.leave();
             }
+        }catch(PolyglotException e){
+            //TODO should the error be surfaced to the user?
+            Log.error("exception jsNode "+node.name+" sourceValues="+sourceValues+"\n"+e.getMessage()+"\n"+e.getSourceLocation());
+        } finally {
+            jc.context.leave();
         }
         return rtrn;
     }
@@ -1350,25 +1488,26 @@ public class NodeService implements NodeServiceInterface {
             return true;
         }
         fingerprint = fingerprint.isObject() && node!=null ? createNamedFingerprintValue(node,(JqObject) fingerprint) : fingerprint;
-        try (Context context = Context.newBuilder("js")
-                .engine(JS_ENGINE)
-                .allowExperimentalOptions(true)
-                .option("js.foreign-object-prototype", "true")
-                .option("js.global-property", "true")
-                .build()) {
-            context.enter();
-            try {
-                context.getBindings("js").putMember("__fp", ProxyJq.wrap(fingerprint));
-                String jsCode = "const __filter = " + filter + ";\n" +
-                        "!!(__filter(__fp));";
-                org.graalvm.polyglot.Value result = context.eval("js", jsCode);
-                return result.asBoolean();
-            } catch (PolyglotException e) {
-                System.err.println("failed to evaluate fingerprint filter: " + e.getMessage());
-                return true;
-            } finally {
-                context.leave();
+        FingerprintFilterKey cacheKey = new FingerprintFilterKey(filter, fingerprint);
+        Boolean cached = fingerprintFilterCache.get(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+        JsEvalContext jc = jsContext.get();
+        jc.context.enter();
+        try {
+            org.graalvm.polyglot.Value filterFn = jc.compileFilter(filter);
+            boolean matched = filterFn.execute(ProxyJq.wrap(fingerprint)).asBoolean();
+            if (fingerprintFilterCache.size() >= FINGERPRINT_FILTER_CACHE_MAX) {
+                fingerprintFilterCache.clear();
             }
+            fingerprintFilterCache.put(cacheKey, matched);
+            return matched;
+        } catch (PolyglotException e) {
+            System.err.println("failed to evaluate fingerprint filter: " + e.getMessage());
+            return true;
+        } finally {
+            jc.context.leave();
         }
     }
 

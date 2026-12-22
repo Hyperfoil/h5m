@@ -76,7 +76,7 @@ public class UploadCmd implements Command<H5mCommandInvocation> {
         for (File f : todo) {
             if (Thread.interrupted()) throw new InterruptedException("Upload interrupted");
             try {
-                JqValue read = JqValues.parse(new String(java.nio.file.Files.readAllBytes(f.toPath())));
+                JqValue read = JqValues.parseDocument(java.nio.file.Files.readAllBytes(f.toPath())).toLazyJqValue();
                 if (read != null) {
                     try {
                         long uploadId = valueService.createRootValue(folder.id(), read);

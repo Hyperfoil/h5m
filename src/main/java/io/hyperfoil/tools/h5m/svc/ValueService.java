@@ -1,5 +1,6 @@
 package io.hyperfoil.tools.h5m.svc;
 
+import io.hyperfoil.tools.jjq.value.JqNull;
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqString;
@@ -14,7 +15,7 @@ import io.hyperfoil.tools.h5m.entity.ValueEntity;
 import io.hyperfoil.tools.h5m.entity.mapper.ApiMapper;
 import io.hyperfoil.tools.h5m.entity.work.Work;
 import io.hyperfoil.tools.h5m.entity.mapper.CycleAvoidingContext;
-import io.hyperfoil.tools.h5m.entity.node.RootNode;
+import io.hyperfoil.tools.h5m.entity.node.*;
 import io.hyperfoil.tools.h5m.queue.KahnDagSort;
 import io.hyperfoil.tools.yaup.HashedLists;
 import jakarta.enterprise.context.ApplicationScoped;
@@ -22,10 +23,16 @@ import io.hyperfoil.tools.h5m.event.ChangeEvent;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.FlushModeType;
+import jakarta.transaction.Status;
+import jakarta.transaction.Synchronization;
+import jakarta.transaction.TransactionManager;
 import jakarta.transaction.Transactional;
 import io.hyperfoil.tools.h5m.provided.DatabaseEngine;
 import jakarta.ws.rs.NotFoundException;
+import org.hibernate.Hibernate;
 import org.hibernate.Session;
+import org.hibernate.SessionFactory;
 import org.hibernate.query.NativeQuery;
 
 import java.io.*;
@@ -34,6 +41,8 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
 
 @ApplicationScoped
@@ -41,6 +50,9 @@ public class ValueService implements ValueServiceInterface {
 
     @Inject
     EntityManager em;
+
+    @Inject
+    TransactionManager tm;
 
     @Inject
     ApiMapper apiMapper;
@@ -111,16 +123,1121 @@ public class ValueService implements ValueServiceInterface {
     @Transactional
     public void purgeValues(){
         em.createNativeQuery("delete from Value").executeUpdate();
+        invalidateAllSeriesOnCommit();
+    }
+
+    // ---- Write-through RD series cache (for Call 1: historical range values by domain) ----
+    // Caches the committed domain-ordered series for (rangeNode, domainNode, fpNode, fpValue, groupNode).
+    // Populated lazily on first cache-eligible RD lookup (via the same adaptive SQL query) and
+    // updated incrementally post-commit from UploadContext as new uploads commit, turning O(N)
+    // historical graph traversals per upload into O(log N + W) in-memory TreeMap window slices.
+    private static final int SERIES_CACHE_MAX_ENTRIES = 4096;
+    private static final int SERIES_CACHE_MAX_TOTAL_POINTS = 500_000;
+
+    private record SeriesKey(long rangeNodeId, long domainNodeId, long fingerprintNodeId,
+                             JqValue fingerprintValue, long groupNodeId) {}
+
+    private record SeriesEntryId(long groupId, long domainId, long rangeId) {}
+
+    private static final class CachedSeries {
+        final TreeMap<JqValue, List<GroupRangeValue>> byDomain = new TreeMap<>();
+        final Set<SeriesEntryId> seenEntries = new HashSet<>();
+
+        synchronized boolean addIfAbsent(JqValue domain, GroupRangeValue value) {
+            if (domain == null || value == null) {
+                return false;
+            }
+            SeriesEntryId id = new SeriesEntryId(value.groupId(), value.domainId(), value.rangeId());
+            if (!seenEntries.add(id)) {
+                return false;
+            }
+            byDomain.computeIfAbsent(domain, _ -> new ArrayList<>(1)).add(value);
+            return true;
+        }
+
+        synchronized int size() {
+            return seenEntries.size();
+        }
+
+        HashedLists<JqValue, GroupRangeValue> slice(JqValue domainValue, int before, int after) {
+            HashedLists<JqValue, GroupRangeValue> result = new HashedLists<>();
+            int beforeLimit = Math.max(0, before + 1);
+            int afterLimit = Math.max(0, after);
+            synchronized (this) {
+                if (byDomain.isEmpty()) {
+                    return result;
+                }
+                if (beforeLimit > 0) {
+                    List<Map.Entry<JqValue, List<GroupRangeValue>>> beforeEntries =
+                            new ArrayList<>(Math.min(beforeLimit, byDomain.size()));
+                    for (Map.Entry<JqValue, List<GroupRangeValue>> entry :
+                            byDomain.headMap(domainValue, true).descendingMap().entrySet()) {
+                        beforeEntries.add(entry);
+                        if (beforeEntries.size() >= beforeLimit) {
+                            break;
+                        }
+                    }
+                    for (int i = beforeEntries.size() - 1; i >= 0; i--) {
+                        Map.Entry<JqValue, List<GroupRangeValue>> entry = beforeEntries.get(i);
+                        JqValue dom = entry.getKey();
+                        for (GroupRangeValue grv : entry.getValue()) {
+                            result.put(dom, grv);
+                        }
+                    }
+                }
+                if (afterLimit > 0) {
+                    int count = 0;
+                    for (Map.Entry<JqValue, List<GroupRangeValue>> entry :
+                            byDomain.tailMap(domainValue, false).entrySet()) {
+                        JqValue dom = entry.getKey();
+                        for (GroupRangeValue grv : entry.getValue()) {
+                            result.put(dom, grv);
+                        }
+                        if (++count >= afterLimit) {
+                            break;
+                        }
+                    }
+                }
+            }
+            return result;
+        }
+    }
+
+    private static final int NODE_HAS_VALUE_CACHE_MAX_ENTRIES = 16384;
+
+    private record WorkExecutionScope(long startCommitCounter, UploadContext uploadCtx) {}
+
+    private final ConcurrentHashMap<SeriesKey, CachedSeries> seriesCache = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, Boolean> nodeHasAnyValueCache = new ConcurrentHashMap<>();
+    private final Map<Long, Set<SeriesKey>> seriesKeysByNodeId = new HashMap<>();
+    private final LinkedHashSet<SeriesKey> seriesInsertionOrder = new LinkedHashSet<>();
+    private final Map<Long, Long> seriesNodeVersions = new HashMap<>();
+    private final Object seriesInstallLock = new Object();
+    private final AtomicInteger activeSeriesLoads = new AtomicInteger(0);
+    private final AtomicLong globalSeriesInvalidationEpoch = new AtomicLong(0);
+    private final AtomicLong globalSeriesCommitCounter = new AtomicLong(0);
+    private int totalCachedSeriesPoints = 0;
+    private final ThreadLocal<WorkExecutionScope> workExecutionScope = new ThreadLocal<>();
+
+    public long currentSeriesCommitCounter() {
+        return globalSeriesCommitCounter.get();
+    }
+
+    public void beginWorkSeriesScope(long startCommitCounter) {
+        beginWorkSeriesScope(startCommitCounter, null);
+    }
+
+    public void beginWorkSeriesScope(long startCommitCounter, UploadContext uploadCtx) {
+        workExecutionScope.set(new WorkExecutionScope(startCommitCounter, uploadCtx));
+    }
+
+    public void endWorkSeriesScope() {
+        workExecutionScope.remove();
+    }
+
+    public boolean isSeriesCacheEligible() {
+        return workExecutionScope.get() != null;
+    }
+
+    private long nodeVersionLocked(long nodeId) {
+        return seriesNodeVersions.getOrDefault(nodeId, 0L);
+    }
+
+    private void bumpNodeVersionLocked(long nodeId) {
+        seriesNodeVersions.merge(nodeId, 1L, Long::sum);
+    }
+
+    private void linkSeriesKeyLocked(long nodeId, SeriesKey key) {
+        seriesKeysByNodeId.computeIfAbsent(nodeId, _ -> new HashSet<>()).add(key);
+    }
+
+    private void unlinkSeriesKeyLocked(long nodeId, SeriesKey key) {
+        Set<SeriesKey> keys = seriesKeysByNodeId.get(nodeId);
+        if (keys != null) {
+            keys.remove(key);
+            if (keys.isEmpty()) {
+                seriesKeysByNodeId.remove(nodeId);
+            }
+        }
+    }
+
+    private void removeSeriesKeyLocked(SeriesKey key) {
+        CachedSeries removed = seriesCache.remove(key);
+        seriesInsertionOrder.remove(key);
+        if (removed != null) {
+            totalCachedSeriesPoints = Math.max(0, totalCachedSeriesPoints - removed.size());
+        }
+        unlinkSeriesKeyLocked(key.rangeNodeId, key);
+        unlinkSeriesKeyLocked(key.domainNodeId, key);
+        unlinkSeriesKeyLocked(key.fingerprintNodeId, key);
+        unlinkSeriesKeyLocked(key.groupNodeId, key);
+    }
+
+    private void evictSeriesIfOverLimitLocked(SeriesKey protectKey) {
+        while ((seriesCache.size() > SERIES_CACHE_MAX_ENTRIES
+                || totalCachedSeriesPoints > SERIES_CACHE_MAX_TOTAL_POINTS)
+                && !seriesInsertionOrder.isEmpty()) {
+            Iterator<SeriesKey> it = seriesInsertionOrder.iterator();
+            SeriesKey candidate = it.next();
+            if (candidate.equals(protectKey)) {
+                if (!it.hasNext()) {
+                    break;
+                }
+                candidate = it.next();
+            }
+            removeSeriesKeyLocked(candidate);
+        }
+    }
+
+    public void clearSeriesCache() {
+        globalSeriesCommitCounter.incrementAndGet();
+        synchronized (seriesInstallLock) {
+            globalSeriesInvalidationEpoch.incrementAndGet();
+            seriesCache.clear();
+            nodeHasAnyValueCache.clear();
+            seriesKeysByNodeId.clear();
+            seriesInsertionOrder.clear();
+            seriesNodeVersions.clear();
+            totalCachedSeriesPoints = 0;
+        }
+    }
+
+    public void invalidateSeriesForNode(long nodeId) {
+        globalSeriesCommitCounter.incrementAndGet();
+        synchronized (seriesInstallLock) {
+            bumpNodeVersionLocked(nodeId);
+            nodeHasAnyValueCache.remove(nodeId);
+            Set<SeriesKey> keys = seriesKeysByNodeId.remove(nodeId);
+            if (keys != null) {
+                for (SeriesKey key : keys) {
+                    removeSeriesKeyLocked(key);
+                }
+            }
+        }
+    }
+
+    public void invalidateSeriesForNodes(Collection<Long> nodeIds) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            return;
+        }
+        globalSeriesCommitCounter.incrementAndGet();
+        synchronized (seriesInstallLock) {
+            for (Long nodeId : nodeIds) {
+                if (nodeId == null) continue;
+                bumpNodeVersionLocked(nodeId);
+                nodeHasAnyValueCache.remove(nodeId);
+                Set<SeriesKey> keys = seriesKeysByNodeId.remove(nodeId);
+                if (keys != null) {
+                    for (SeriesKey key : keys) {
+                        removeSeriesKeyLocked(key);
+                    }
+                }
+            }
+        }
+    }
+
+    private void invalidateAllSeriesOnCommit() {
+        clearSeriesCache();
+        registerPostCommitSeriesInvalidation(null, null, true);
+    }
+
+    private void invalidateSeriesNodeOnCommit(Long nodeId) {
+        if (nodeId == null) {
+            invalidateAllSeriesOnCommit();
+            return;
+        }
+        invalidateSeriesForNode(nodeId);
+        registerPostCommitSeriesInvalidation(nodeId, null, false);
+    }
+
+    private void invalidateSeriesNodesOnCommit(Collection<Long> nodeIds) {
+        if (nodeIds == null || nodeIds.isEmpty()) {
+            return;
+        }
+        Set<Long> snapshot = new HashSet<>(nodeIds);
+        invalidateSeriesForNodes(snapshot);
+        registerPostCommitSeriesInvalidation(null, snapshot, false);
+    }
+
+    private void registerPostCommitSeriesInvalidation(Long singleNodeId, Set<Long> multipleNodeIds, boolean clearAll) {
+        try {
+            if (tm != null && tm.getStatus() == Status.STATUS_ACTIVE) {
+                tm.getTransaction().registerSynchronization(new Synchronization() {
+                    @Override
+                    public void beforeCompletion() {}
+
+                    @Override
+                    public void afterCompletion(int status) {
+                        if (status == Status.STATUS_COMMITTED) {
+                            if (clearAll) {
+                                clearSeriesCache();
+                            } else if (singleNodeId != null) {
+                                invalidateSeriesForNode(singleNodeId);
+                            } else if (multipleNodeIds != null) {
+                                invalidateSeriesForNodes(multipleNodeIds);
+                            }
+                        }
+                    }
+                });
+            }
+        } catch (Exception ignored) {
+            // Immediate invalidation already ran above.
+        }
+    }
+
+    private List<Map.Entry<SeriesKey, CachedSeries>> collectAffectedSeriesLocked(
+            long nodeId, List<Map.Entry<SeriesKey, CachedSeries>> acc, Set<SeriesKey> seenKeys) {
+        Set<SeriesKey> keys = seriesKeysByNodeId.get(nodeId);
+        if (keys == null || keys.isEmpty()) {
+            return acc;
+        }
+        for (SeriesKey key : keys) {
+            if (seenKeys != null && !seenKeys.add(key)) {
+                continue;
+            }
+            CachedSeries series = seriesCache.get(key);
+            if (series != null) {
+                if (acc == null) {
+                    acc = new ArrayList<>(keys.size());
+                }
+                acc.add(Map.entry(key, series));
+            }
+        }
+        return acc;
+    }
+
+    private List<InFlightValue> findGroupAncestors(UploadContext ctx, InFlightValue start, long groupNodeId) {
+        if (start.nodeId == groupNodeId) {
+            return List.of(start);
+        }
+        if (start.sourceIds.length == 0) {
+            return List.of();
+        }
+        List<InFlightValue> groups = null;
+        ArrayDeque<Long> queue = new ArrayDeque<>(4);
+        Set<Long> visited = new HashSet<>();
+        for (long pid : start.sourceIds) {
+            if (visited.add(pid)) {
+                queue.add(pid);
+            }
+        }
+        while (!queue.isEmpty()) {
+            long vid = queue.poll();
+            InFlightValue iv = ctx.byValueId.get(vid);
+            if (iv == null) continue;
+            if (iv.nodeId == groupNodeId) {
+                if (groups == null) {
+                    groups = new ArrayList<>(2);
+                }
+                groups.add(iv);
+            } else {
+                for (long pid : iv.sourceIds) {
+                    if (visited.add(pid)) {
+                        queue.add(pid);
+                    }
+                }
+            }
+        }
+        return groups != null ? groups : List.of();
+    }
+
+    /**
+     * Incrementally updates cached RD series strictly AFTER a Work transaction commits
+     * and {@link #recordInFlightValues(UploadContext, List)} has updated {@code ctx}.
+     */
+    public void onUploadValuesCommitted(UploadContext ctx, List<InFlightValue> newValues) {
+        if (ctx == null || ctx.invalidated || newValues == null || newValues.isEmpty()) {
+            return;
+        }
+        globalSeriesCommitCounter.incrementAndGet();
+        long firstNodeId = newValues.getFirst().nodeId;
+        Set<Long> extraNodeIds = null;
+        for (int i = 1, size = newValues.size(); i < size; i++) {
+            long nid = newValues.get(i).nodeId;
+            if (nid != firstNodeId) {
+                if (extraNodeIds == null) {
+                    extraNodeIds = new HashSet<>(4);
+                    extraNodeIds.add(firstNodeId);
+                }
+                extraNodeIds.add(nid);
+            }
+        }
+        if (seriesCache.isEmpty() && activeSeriesLoads.get() == 0 && nodeHasAnyValueCache.isEmpty()) {
+            return;
+        }
+        List<Map.Entry<SeriesKey, CachedSeries>> affected = null;
+        synchronized (seriesInstallLock) {
+            if (extraNodeIds == null) {
+                bumpNodeVersionLocked(firstNodeId);
+                if (nodeHasAnyValueCache.size() < NODE_HAS_VALUE_CACHE_MAX_ENTRIES
+                        || nodeHasAnyValueCache.containsKey(firstNodeId)) {
+                    nodeHasAnyValueCache.put(firstNodeId, Boolean.TRUE);
+                }
+                affected = collectAffectedSeriesLocked(firstNodeId, null, null);
+            } else {
+                Set<SeriesKey> seenKeys = new HashSet<>();
+                for (Long nid : extraNodeIds) {
+                    bumpNodeVersionLocked(nid);
+                    if (nodeHasAnyValueCache.size() < NODE_HAS_VALUE_CACHE_MAX_ENTRIES
+                            || nodeHasAnyValueCache.containsKey(nid)) {
+                        nodeHasAnyValueCache.put(nid, Boolean.TRUE);
+                    }
+                    affected = collectAffectedSeriesLocked(nid, affected, seenKeys);
+                }
+            }
+        }
+        if (affected == null || affected.isEmpty()) {
+            return;
+        }
+
+        List<Map.Entry<SeriesKey, Integer>> addedPerSeries = null;
+        for (Map.Entry<SeriesKey, CachedSeries> entry : affected) {
+            SeriesKey key = entry.getKey();
+            CachedSeries series = entry.getValue();
+            if (!ctx.hasValuesForNode(key.groupNodeId)
+                    || !ctx.hasValuesForNode(key.rangeNodeId)
+                    || !ctx.hasValuesForNode(key.domainNodeId)
+                    || !ctx.hasValuesForNode(key.fingerprintNodeId)) {
+                continue;
+            }
+            List<InFlightValue> rangeVals = ctx.getValuesForNode(key.rangeNodeId);
+            Map<Long, List<InFlightValue>> rangesByGroupId = new HashMap<>(Math.max(4, rangeVals.size() * 2));
+            for (InFlightValue rv : rangeVals) {
+                for (InFlightValue groupVal : findGroupAncestors(ctx, rv, key.groupNodeId)) {
+                    rangesByGroupId.computeIfAbsent(groupVal.id, _ -> new ArrayList<>(1)).add(rv);
+                }
+            }
+            if (rangesByGroupId.isEmpty()) {
+                continue;
+            }
+            int added = 0;
+            for (Map.Entry<Long, List<InFlightValue>> grpEntry : rangesByGroupId.entrySet()) {
+                InFlightValue groupVal = ctx.byValueId.get(grpEntry.getKey());
+                if (groupVal == null) continue;
+                boolean fpMatched = (key.fingerprintNodeId == key.groupNodeId)
+                        && Objects.equals(groupVal.data, key.fingerprintValue);
+                List<InFlightValue> domainVals = null;
+                if (key.domainNodeId == key.groupNodeId && groupVal.data != null) {
+                    domainVals = List.of(groupVal);
+                }
+                boolean needFpWalk = !fpMatched && key.fingerprintNodeId != key.groupNodeId;
+                boolean needDomWalk = key.domainNodeId != key.groupNodeId;
+                if (needFpWalk || needDomWalk) {
+                    List<Long> rootChildren = ctx.childrenByParentId.get(groupVal.id);
+                    if (rootChildren != null && !rootChildren.isEmpty()) {
+                        ArrayDeque<Long> queue = new ArrayDeque<>(rootChildren.size());
+                        Set<Long> visited = new HashSet<>();
+                        for (Long cid : rootChildren) {
+                            if (visited.add(cid)) {
+                                queue.add(cid);
+                            }
+                        }
+                        while (!queue.isEmpty()) {
+                            long vid = queue.poll();
+                            InFlightValue iv = ctx.byValueId.get(vid);
+                            if (iv == null) continue;
+                            if (needFpWalk && !fpMatched && iv.nodeId == key.fingerprintNodeId
+                                    && Objects.equals(iv.data, key.fingerprintValue)) {
+                                fpMatched = true;
+                            }
+                            if (needDomWalk && iv.nodeId == key.domainNodeId && iv.data != null) {
+                                if (domainVals == null) {
+                                    domainVals = new ArrayList<>(2);
+                                }
+                                domainVals.add(iv);
+                            }
+                            List<Long> children = ctx.childrenByParentId.get(vid);
+                            if (children != null) {
+                                for (Long cid : children) {
+                                    if (visited.add(cid)) {
+                                        queue.add(cid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!fpMatched || domainVals == null || domainVals.isEmpty()) {
+                    continue;
+                }
+                List<InFlightValue> groupRangeVals = grpEntry.getValue();
+                for (InFlightValue dv : domainVals) {
+                    for (InFlightValue rv : groupRangeVals) {
+                        JqValue rangeData = rv.data != null ? rv.data : JqNull.NULL;
+                        if (series.addIfAbsent(dv.data, new GroupRangeValue(groupVal.id, dv.id, rv.id, rangeData))) {
+                            added++;
+                        }
+                    }
+                }
+            }
+            if (added > 0) {
+                if (addedPerSeries == null) {
+                    addedPerSeries = new ArrayList<>(2);
+                }
+                addedPerSeries.add(Map.entry(key, added));
+            }
+        }
+
+        if (addedPerSeries != null) {
+            synchronized (seriesInstallLock) {
+                SeriesKey lastKey = null;
+                for (Map.Entry<SeriesKey, Integer> e : addedPerSeries) {
+                    if (seriesCache.containsKey(e.getKey())) {
+                        totalCachedSeriesPoints += e.getValue();
+                        lastKey = e.getKey();
+                    }
+                }
+                evictSeriesIfOverLimitLocked(lastKey);
+            }
+        }
+    }
+
+    // ---- In-flight upload index & transient ephemeral data store ----
+    // Scoped to active uploads (registered after createRootValue commits, cleared in
+    // ProcessingService.createForIngestion's finally block). Eliminates redundant
+    // per-Work recursive CTEs, skips DB persistence of ephemeral intermediate data
+    // (which would be nullified at upload completion anyway), and avoids attaching
+    // managed ancestor ValueEntity graphs into Hibernate Sessions on flush.
+    public static final class InFlightValue {
+        public final long id;
+        public final int idx;
+        public final long nodeId;
+        public final JqValue data;
+        public final long[] sourceIds;
+        public final boolean ephemeral;
+        final String path;
+
+        public InFlightValue(long id, int idx, long nodeId, JqValue data, long[] sourceIds, boolean ephemeral) {
+            this(id, idx, nodeId, data, sourceIds, ephemeral, null);
+        }
+
+        private InFlightValue(long id, int idx, long nodeId, JqValue data, long[] sourceIds, boolean ephemeral, String path) {
+            this.id = id;
+            this.idx = idx;
+            this.nodeId = nodeId;
+            this.data = data;
+            this.sourceIds = sourceIds != null ? sourceIds : new long[0];
+            this.ephemeral = ephemeral;
+            this.path = path;
+        }
+
+        InFlightValue withPath(String computedPath) {
+            return new InFlightValue(id, idx, nodeId, data, sourceIds, ephemeral, computedPath);
+        }
+
+        InFlightValue withData(JqValue updatedData) {
+            return new InFlightValue(id, idx, nodeId, updatedData, sourceIds, ephemeral, path);
+        }
+    }
+
+    /**
+     * Immutable per-upload snapshot of the folder's node DAG (loaded once in
+     * {@link #createRootValue(long, JqValue)}). Eliminates per-Work
+     * {@code getDependentNodes} HQL lookups, {@code Work.precomputeAncestors}
+     * Hibernate collection walks, and {@code computeAllowed*NodeIds} graph walks.
+     * Invalidated immediately if any node definition changes mid-upload.
+     */
+    public static final class UploadNodeGraph {
+        private record AllowedNodeKey(long rootNodeId, List<Long> targetNodeIds) {}
+
+        final Map<Long, NodeEntity> stubById;
+        final Map<Long, List<NodeEntity>> dependentStubsByNodeId;
+        final Map<Long, List<NodeEntity>> sourceStubsByNodeId;
+        final Map<Long, List<Long>> parentIdsByNodeId;
+        final Map<Long, Set<Long>> ancestorNodeIdsByNodeId;
+        final ConcurrentHashMap<AllowedNodeKey, Optional<Set<Long>>> allowedNodeCache = new ConcurrentHashMap<>();
+
+        UploadNodeGraph(Map<Long, NodeEntity> stubById,
+                        Map<Long, List<NodeEntity>> dependentStubsByNodeId,
+                        Map<Long, List<NodeEntity>> sourceStubsByNodeId,
+                        Map<Long, List<Long>> parentIdsByNodeId,
+                        Map<Long, Set<Long>> ancestorNodeIdsByNodeId) {
+            this.stubById = stubById;
+            this.dependentStubsByNodeId = dependentStubsByNodeId;
+            this.sourceStubsByNodeId = sourceStubsByNodeId;
+            this.parentIdsByNodeId = parentIdsByNodeId;
+            this.ancestorNodeIdsByNodeId = ancestorNodeIdsByNodeId;
+        }
+
+        public List<NodeEntity> getDependentStubs(long nodeId) {
+            return dependentStubsByNodeId.getOrDefault(nodeId, List.of());
+        }
+
+        public List<NodeEntity> getSourceStubs(long nodeId) {
+            return sourceStubsByNodeId.getOrDefault(nodeId, List.of());
+        }
+
+        public Set<Long> getAncestorNodeIds(long nodeId) {
+            return ancestorNodeIdsByNodeId.getOrDefault(nodeId, Collections.emptySet());
+        }
+
+        boolean containsNode(Long nodeId) {
+            return nodeId != null && stubById.containsKey(nodeId);
+        }
+
+        boolean containsAllNodes(Collection<Long> nodeIds) {
+            for (Long id : nodeIds) {
+                if (id == null || !stubById.containsKey(id)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        Set<Long> computeAllowedNodeIds(long rootNodeId, Collection<Long> targetNodeIds) {
+            List<Long> targets = targetNodeIds instanceof List<Long> l ? l : List.copyOf(targetNodeIds);
+            AllowedNodeKey key = new AllowedNodeKey(rootNodeId, targets);
+            Optional<Set<Long>> cached = allowedNodeCache.get(key);
+            if (cached != null) {
+                return cached.orElse(null);
+            }
+            Set<Long> computed = computeAllowedUncached(rootNodeId, targets);
+            Set<Long> frozen = computed != null ? Collections.unmodifiableSet(computed) : null;
+            allowedNodeCache.put(key, frozen != null ? Optional.of(frozen) : Optional.empty());
+            return frozen;
+        }
+
+        private Set<Long> computeAllowedUncached(long rootNodeId, List<Long> targets) {
+            Set<Long> allowed = new HashSet<>();
+            for (Long targetId : targets) {
+                if (targetId == null || targetId == rootNodeId) {
+                    return null;
+                }
+                List<Long> directParents = parentIdsByNodeId.get(targetId);
+                if (directParents == null || directParents.isEmpty()) {
+                    return null;
+                }
+                boolean reachedRoot = false;
+                Set<Long> visited = new HashSet<>();
+                ArrayDeque<Long> stack = new ArrayDeque<>();
+                stack.push(targetId);
+                while (!stack.isEmpty()) {
+                    long curId = stack.pop();
+                    if (curId == rootNodeId) {
+                        reachedRoot = true;
+                        continue;
+                    }
+                    if (visited.add(curId)) {
+                        allowed.add(curId);
+                        List<Long> parents = parentIdsByNodeId.get(curId);
+                        if (parents != null) {
+                            for (Long pid : parents) {
+                                stack.push(pid);
+                            }
+                        }
+                    }
+                }
+                if (!reachedRoot) {
+                    return null;
+                }
+            }
+            return allowed;
+        }
+    }
+
+    private static NodeEntity createDetachedNodeStub(NodeEntity node) {
+        NodeEntity stub = switch (node.type()) {
+            case EDIVISIVE -> new EDivisive();
+            case FINGERPRINT -> new FingerprintNode();
+            case FIXED_THRESHOLD -> new FixedThreshold();
+            case JQ -> new JqNode();
+            case JS -> new JsNode();
+            case JSONATA -> new JsonataNode();
+            case RELATIVE_DIFFERENCE -> new RelativeDifference();
+            case ROOT -> new RootNode();
+            case STDDEV_ANOMALY -> new StdDevAnomaly();
+            case SPLIT -> new SplitNode();
+            case USER_INPUT -> new UserInputNode();
+        };
+        stub.id = node.id;
+        stub.name = node.name;
+        stub.operation = node.operation;
+        stub.sources = List.of();
+        return stub;
+    }
+
+    @SuppressWarnings("unchecked")
+    private UploadNodeGraph buildUploadNodeGraph(FolderEntity folder) {
+        Map<Long, NodeEntity> stubById = new HashMap<>();
+        if (folder.group.root != null && folder.group.root.id != null) {
+            stubById.put(folder.group.root.id, createDetachedNodeStub(folder.group.root));
+        }
+        if (folder.group.sources != null) {
+            for (NodeEntity n : folder.group.sources) {
+                if (n != null && n.id != null) {
+                    stubById.put(n.id, createDetachedNodeStub(n));
+                }
+            }
+        }
+        if (stubById.isEmpty()) {
+            return null;
+        }
+        List<Object[]> edges = em.createNativeQuery("""
+                SELECT ne.parent_id, ne.child_id
+                FROM node_edge ne
+                WHERE ne.child_id IN (:nodeIds) OR ne.parent_id IN (:nodeIds)
+                ORDER BY ne.child_id, ne.idx
+                """)
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("nodeIds", stubById.keySet())
+                .getResultList();
+
+        Map<Long, List<Long>> parentIdsByNodeId = new HashMap<>();
+        Map<Long, List<NodeEntity>> sourceStubsByNodeId = new HashMap<>();
+        Map<Long, LinkedHashSet<Long>> dependentIdsByNodeId = new HashMap<>();
+        for (Object[] row : edges) {
+            long parentId = ((Number) row[0]).longValue();
+            long childId = ((Number) row[1]).longValue();
+            NodeEntity parentStub = stubById.get(parentId);
+            if (parentStub == null) {
+                NodeEntity loaded = em.find(NodeEntity.class, parentId);
+                if (loaded == null) return null;
+                parentStub = createDetachedNodeStub(loaded);
+                stubById.put(parentId, parentStub);
+            }
+            NodeEntity childStub = stubById.get(childId);
+            if (childStub == null) {
+                NodeEntity loaded = em.find(NodeEntity.class, childId);
+                if (loaded == null) return null;
+                childStub = createDetachedNodeStub(loaded);
+                stubById.put(childId, childStub);
+            }
+            parentIdsByNodeId.computeIfAbsent(childId, _ -> new ArrayList<>(2)).add(parentId);
+            sourceStubsByNodeId.computeIfAbsent(childId, _ -> new ArrayList<>(2)).add(parentStub);
+            dependentIdsByNodeId.computeIfAbsent(parentId, _ -> new LinkedHashSet<>()).add(childId);
+        }
+
+        Map<Long, List<NodeEntity>> dependentStubsByNodeId = new HashMap<>(dependentIdsByNodeId.size() * 2);
+        for (Map.Entry<Long, LinkedHashSet<Long>> e : dependentIdsByNodeId.entrySet()) {
+            List<NodeEntity> deps = new ArrayList<>(e.getValue().size());
+            for (Long depId : e.getValue()) {
+                deps.add(stubById.get(depId));
+            }
+            dependentStubsByNodeId.put(e.getKey(), Collections.unmodifiableList(deps));
+        }
+
+        Map<Long, List<Long>> frozenParentIds = new HashMap<>(parentIdsByNodeId.size() * 2);
+        for (Map.Entry<Long, List<Long>> e : parentIdsByNodeId.entrySet()) {
+            frozenParentIds.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
+        }
+        Map<Long, List<NodeEntity>> frozenSourceStubs = new HashMap<>(sourceStubsByNodeId.size() * 2);
+        for (Map.Entry<Long, List<NodeEntity>> e : sourceStubsByNodeId.entrySet()) {
+            frozenSourceStubs.put(e.getKey(), Collections.unmodifiableList(e.getValue()));
+        }
+
+        Map<Long, Set<Long>> ancestorsByNodeId = new HashMap<>(stubById.size() * 2);
+        for (Long nodeId : stubById.keySet()) {
+            List<Long> directParents = frozenParentIds.get(nodeId);
+            if (directParents == null || directParents.isEmpty()) {
+                ancestorsByNodeId.put(nodeId, Collections.emptySet());
+                continue;
+            }
+            Set<Long> ancestors = new HashSet<>();
+            ArrayDeque<Long> queue = new ArrayDeque<>(directParents);
+            while (!queue.isEmpty()) {
+                Long pid = queue.poll();
+                if (ancestors.add(pid)) {
+                    List<Long> grandParents = frozenParentIds.get(pid);
+                    if (grandParents != null) {
+                        queue.addAll(grandParents);
+                    }
+                }
+            }
+            ancestorsByNodeId.put(nodeId, Collections.unmodifiableSet(ancestors));
+        }
+
+        return new UploadNodeGraph(
+                Collections.unmodifiableMap(stubById),
+                Collections.unmodifiableMap(dependentStubsByNodeId),
+                Collections.unmodifiableMap(frozenSourceStubs),
+                Collections.unmodifiableMap(frozenParentIds),
+                Collections.unmodifiableMap(ancestorsByNodeId));
+    }
+
+    public static final class UploadContext {
+        public final long rootValueId;
+        public final long rootNodeId;
+        public final long folderId;
+        public final String folderName;
+        public final JqValue rootData;
+        final Set<Long> ephemeralNodeIds;
+        final Set<Long> evictableNodeIds;
+        public volatile UploadNodeGraph nodeGraph;
+        volatile boolean ephemeralFlagsStale = false;
+        final ConcurrentHashMap<Long, List<InFlightValue>> byNodeId = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<Long, InFlightValue> byValueId = new ConcurrentHashMap<>();
+        final ConcurrentHashMap<Long, List<Long>> childrenByParentId = new ConcurrentHashMap<>();
+        final Set<Long> ephemeralValueIds = ConcurrentHashMap.newKeySet();
+        volatile boolean invalidated = false;
+
+        UploadContext(long rootValueId, long rootNodeId, long folderId, String folderName,
+                      JqValue rootData, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
+                      UploadNodeGraph nodeGraph) {
+            this.rootValueId = rootValueId;
+            this.rootNodeId = rootNodeId;
+            this.folderId = folderId;
+            this.folderName = folderName;
+            this.rootData = rootData;
+            this.ephemeralNodeIds = ephemeralNodeIds;
+            this.evictableNodeIds = evictableNodeIds;
+            this.nodeGraph = nodeGraph;
+            String rootPath = rootNodeId + "=0,";
+            InFlightValue rootVal = new InFlightValue(rootValueId, 0, rootNodeId, rootData, new long[0], false, rootPath);
+            byValueId.put(rootValueId, rootVal);
+            byNodeId.put(rootNodeId, List.of(rootVal));
+        }
+
+        public boolean isEphemeralNode(long nodeId) {
+            return ephemeralNodeIds.contains(nodeId);
+        }
+
+        boolean isEvictableNode(long nodeId) {
+            return evictableNodeIds.contains(nodeId);
+        }
+
+        public boolean hasValuesForNode(long nodeId) {
+            List<InFlightValue> list = byNodeId.get(nodeId);
+            return list != null && !list.isEmpty();
+        }
+
+        List<InFlightValue> getValuesForNode(long nodeId) {
+            return byNodeId.getOrDefault(nodeId, List.of());
+        }
+
+        String pathOf(long valueId) {
+            InFlightValue iv = byValueId.get(valueId);
+            return iv != null ? iv.path : null;
+        }
+
+        synchronized void recordValues(List<InFlightValue> values,
+                                       ConcurrentHashMap<Long, UploadContext> uploadByValueId,
+                                       ConcurrentHashMap<Long, JqValue> inFlightEphemeralData) {
+            if (values == null || values.isEmpty()) {
+                return;
+            }
+            Map<Long, List<InFlightValue>> groupedByNode = new HashMap<>();
+            Map<Long, List<Long>> newChildrenByParent = new HashMap<>();
+            for (InFlightValue raw : values) {
+                String computedPath = computeInFlightPath(raw);
+                InFlightValue iv = raw.withPath(computedPath);
+                byValueId.put(iv.id, iv);
+                uploadByValueId.put(iv.id, this);
+                groupedByNode.computeIfAbsent(iv.nodeId, _ -> new ArrayList<>()).add(iv);
+                for (long parentId : iv.sourceIds) {
+                    newChildrenByParent.computeIfAbsent(parentId, _ -> new ArrayList<>()).add(iv.id);
+                }
+                if (iv.ephemeral && iv.data != null) {
+                    inFlightEphemeralData.put(iv.id, iv.data);
+                    ephemeralValueIds.add(iv.id);
+                }
+            }
+            for (Map.Entry<Long, List<InFlightValue>> entry : groupedByNode.entrySet()) {
+                long nid = entry.getKey();
+                List<InFlightValue> existing = byNodeId.get(nid);
+                List<InFlightValue> merged = existing == null
+                        ? new ArrayList<>(entry.getValue())
+                        : new ArrayList<>(existing.size() + entry.getValue().size());
+                if (existing != null) {
+                    merged.addAll(existing);
+                    merged.addAll(entry.getValue());
+                }
+                merged.sort(Comparator.comparingInt((InFlightValue a) -> a.idx).thenComparingLong(a -> a.id));
+                byNodeId.put(nid, Collections.unmodifiableList(merged));
+            }
+            for (Map.Entry<Long, List<Long>> entry : newChildrenByParent.entrySet()) {
+                long pid = entry.getKey();
+                List<Long> existing = childrenByParentId.get(pid);
+                List<Long> merged = existing == null
+                        ? new ArrayList<>(entry.getValue())
+                        : new ArrayList<>(existing.size() + entry.getValue().size());
+                if (existing != null) {
+                    merged.addAll(existing);
+                    merged.addAll(entry.getValue());
+                }
+                childrenByParentId.put(pid, Collections.unmodifiableList(merged));
+            }
+        }
+
+        private String computeInFlightPath(InFlightValue iv) {
+            StringBuilder sb = new StringBuilder();
+            sb.append(iv.nodeId).append('=').append(iv.idx).append(',');
+            for (int i = 0; i < iv.sourceIds.length; i++) {
+                if (i > 0) sb.append(',');
+                InFlightValue parent = byValueId.get(iv.sourceIds[i]);
+                if (parent != null && parent.path != null) {
+                    sb.append(parent.path);
+                } else {
+                    return null;
+                }
+            }
+            return sb.toString();
+        }
+
+        synchronized void updateValueData(long valueId, JqValue newData, boolean ephemeral,
+                                          ConcurrentHashMap<Long, JqValue> inFlightEphemeralData) {
+            if (ephemeral) {
+                if (newData != null) {
+                    inFlightEphemeralData.put(valueId, newData);
+                    ephemeralValueIds.add(valueId);
+                } else {
+                    inFlightEphemeralData.remove(valueId);
+                }
+            }
+            InFlightValue old = byValueId.get(valueId);
+            if (old != null) {
+                InFlightValue updated = old.withData(newData);
+                byValueId.put(valueId, updated);
+                List<InFlightValue> existing = byNodeId.get(old.nodeId);
+                if (existing != null) {
+                    List<InFlightValue> replaced = new ArrayList<>(existing.size());
+                    for (InFlightValue iv : existing) {
+                        replaced.add(iv.id == valueId ? updated : iv);
+                    }
+                    byNodeId.put(old.nodeId, Collections.unmodifiableList(replaced));
+                }
+            }
+        }
+
+        synchronized void invalidate() {
+            invalidated = true;
+            ephemeralFlagsStale = true;
+        }
+    }
+
+    private final ConcurrentHashMap<Long, UploadContext> inFlightUploads = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, UploadContext> uploadByValueId = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<Long, JqValue> inFlightEphemeralData = new ConcurrentHashMap<>();
+
+    public UploadContext getInFlightUpload(long rootValueId) {
+        return inFlightUploads.get(rootValueId);
+    }
+
+    private UploadContext getActiveInFlightUpload(Long rootValueId) {
+        if (rootValueId == null) return null;
+        UploadContext ctx = inFlightUploads.get(rootValueId);
+        return (ctx != null && !ctx.invalidated) ? ctx : null;
+    }
+
+    private UploadContext getActiveUploadForValues(Collection<ValueEntity> values) {
+        if (values == null || values.isEmpty() || uploadByValueId.isEmpty()) {
+            return null;
+        }
+        UploadContext common = null;
+        for (ValueEntity v : values) {
+            if (v == null || v.id == null) continue;
+            UploadContext ctx = uploadByValueId.get(v.id);
+            if (ctx == null || ctx.invalidated) {
+                return null;
+            }
+            if (common == null) {
+                common = ctx;
+            } else if (common != ctx) {
+                return null;
+            }
+        }
+        return common;
+    }
+
+    public void recordInFlightValues(UploadContext ctx, List<InFlightValue> values) {
+        if (ctx != null && values != null && !values.isEmpty()) {
+            ctx.recordValues(values, uploadByValueId, inFlightEphemeralData);
+        }
+    }
+
+    public void updateInFlightValueData(UploadContext ctx, long valueId, JqValue newData, boolean ephemeral) {
+        if (ctx != null) {
+            ctx.updateValueData(valueId, newData, ephemeral, inFlightEphemeralData);
+        } else if (ephemeral) {
+            if (newData != null) {
+                inFlightEphemeralData.put(valueId, newData);
+            } else {
+                inFlightEphemeralData.remove(valueId);
+            }
+        }
+    }
+
+    public void removeInFlightEphemeralData(long valueId) {
+        inFlightEphemeralData.remove(valueId);
+    }
+
+    public void invalidateInFlightUpload(UploadContext ctx) {
+        if (ctx != null) {
+            ctx.invalidate();
+        }
+    }
+
+    public JqValue resolveData(ValueEntity value) {
+        if (value == null) return null;
+        if (value.data != null) return value.data;
+        if (value.id != null && !inFlightEphemeralData.isEmpty()) {
+            return inFlightEphemeralData.get(value.id);
+        }
+        return null;
+    }
+
+    public String computePath(UploadContext ctx, ValueEntity value) {
+        if (ctx == null || value.sources == null || value.sources.isEmpty()) {
+            return value.getPath();
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append(value.node.getId()).append('=').append(value.idx).append(',');
+        for (int i = 0, size = value.sources.size(); i < size; i++) {
+            if (i > 0) sb.append(',');
+            ValueEntity src = value.sources.get(i);
+            String srcPath = src.id != null ? ctx.pathOf(src.id) : null;
+            if (srcPath != null) {
+                sb.append(srcPath);
+            } else {
+                sb.append(src.getPath());
+            }
+        }
+        return sb.toString();
+    }
+
+    public ValueEntity createDetachedRootEntity(UploadContext ctx) {
+        ValueEntity v = new ValueEntity();
+        v.id = ctx.rootValueId;
+        v.idx = 0;
+        v.node = em.find(NodeEntity.class, ctx.rootNodeId);
+        FolderEntity folderStub = new FolderEntity();
+        folderStub.id = ctx.folderId;
+        folderStub.name = ctx.folderName;
+        v.folder = folderStub;
+        v.data = ctx.rootData;
+        return v;
+    }
+
+    private ValueEntity createDetachedValueEntity(InFlightValue iv, NodeEntity node) {
+        ValueEntity v = new ValueEntity();
+        v.id = iv.id;
+        v.idx = iv.idx;
+        v.node = node;
+        v.data = iv.data;
+        return v;
+    }
+
+    private List<ValueEntity> hydrateFallbackEntities(List<ValueEntity> entities) {
+        if (inFlightEphemeralData.isEmpty() || entities.isEmpty()) {
+            return entities;
+        }
+        List<ValueEntity> result = null;
+        for (int i = 0, size = entities.size(); i < size; i++) {
+            ValueEntity v = entities.get(i);
+            if (v != null && v.id != null && v.data == null) {
+                JqValue ephemeral = inFlightEphemeralData.get(v.id);
+                if (ephemeral != null) {
+                    if (result == null) {
+                        result = new ArrayList<>(entities);
+                    }
+                    ValueEntity copy = new ValueEntity();
+                    copy.id = v.id;
+                    copy.idx = v.idx;
+                    copy.node = v.node;
+                    copy.folder = v.folder;
+                    copy.data = ephemeral;
+                    result.set(i, copy);
+                }
+            }
+        }
+        return result != null ? result : entities;
+    }
+
+    private Value toValueWithEphemeral(ValueEntity entity, CycleAvoidingContext ctx) {
+        Value dto = apiMapper.toValue(entity, ctx);
+        if (dto != null && dto.data() == null && !inFlightEphemeralData.isEmpty()) {
+            JqValue ephemeral = inFlightEphemeralData.get(dto.id());
+            if (ephemeral != null) {
+                return new Value(dto.id(), ephemeral, dto.node(), dto.folder());
+            }
+        }
+        return dto;
+    }
+
+    public void clearInFlightUpload(long rootValueId) {
+        UploadContext ctx = inFlightUploads.remove(rootValueId);
+        if (ctx != null) {
+            for (Long vid : ctx.byValueId.keySet()) {
+                uploadByValueId.remove(vid, ctx);
+            }
+            for (Long vid : ctx.ephemeralValueIds) {
+                inFlightEphemeralData.remove(vid);
+            }
+        }
+    }
+
+    public void invalidateInFlightNodeGraphs() {
+        for (UploadContext ctx : inFlightUploads.values()) {
+            ctx.nodeGraph = null;
+            ctx.ephemeralFlagsStale = true;
+        }
+    }
+
+    /**
+     * Returns true when every ephemeral value created for this in-flight upload was
+     * already persisted with {@code data = NULL} and no node graph or ephemeral-mode
+     * changes occurred mid-upload, allowing {@code completeIngestion()} to skip the
+     * redundant {@link #nullifyEphemeralData(long)} recursive CTE UPDATE.
+     */
+    public boolean canSkipEphemeralNullification(long rootValueId) {
+        UploadContext ctx = getActiveInFlightUpload(rootValueId);
+        return ctx != null && !ctx.ephemeralFlagsStale;
+    }
+
+    public void clearInFlightUploads() {
+        inFlightUploads.clear();
+        uploadByValueId.clear();
+        inFlightEphemeralData.clear();
+    }
+
+    private record RootCreation(long rootValueId, long rootNodeId, long folderId, String folderName,
+                                List<Work> works, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
+                                UploadNodeGraph nodeGraph) {}
+
+    @SuppressWarnings("unchecked")
+    private List<Object[]> queryUploadNodeFlags(long groupId) {
+        return em.createNativeQuery("""
+            SELECT n.id,
+                   CASE WHEN (n.ephemeral = 'DISCARD'
+                              OR (n.ephemeral = 'AUTO' AND EXISTS (
+                                  SELECT 1 FROM node_edge ne
+                                  JOIN node child ON child.id = ne.child_id
+                                  WHERE ne.parent_id = n.id
+                                    AND child.type NOT IN ANALYSIS_NODES
+                              )))
+                         AND n.type NOT IN ROOT_OR_ANALYSIS_NODES
+                         AND NOT EXISTS (
+                             SELECT 1 FROM node_edge ne2
+                             JOIN node det ON det.id = ne2.child_id
+                             WHERE ne2.parent_id = n.id
+                               AND (det.type = 'fp' OR (det.type IN DETECTION_NODES AND (ne2.idx IS NULL OR ne2.idx <> 1)))
+                         )
+                        THEN 1 ELSE 0 END,
+                   CASE WHEN n.type NOT IN ANALYSIS_NODES
+                         AND NOT EXISTS (
+                             SELECT 1 FROM node_edge ne3
+                             JOIN node det3 ON det3.id = ne3.child_id
+                             WHERE ne3.parent_id = n.id
+                               AND (det3.type = 'fp' OR (det3.type IN DETECTION_NODES AND (ne3.idx IS NULL OR ne3.idx <> 1)))
+                         )
+                        THEN 1 ELSE 0 END
+            FROM node n
+            WHERE n.group_id = :groupId
+            """.replaceAll("ROOT_OR_ANALYSIS_NODES", NodeService.ROOT_OR_ANALYSIS_NODES)
+               .replaceAll("ANALYSIS_NODES", NodeService.ANALYSIS_NODES)
+               .replaceAll("DETECTION_NODES", NodeService.DETECTION_NODES))
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("groupId", groupId)
+                .getResultList();
     }
 
     @Override
     public long createRootValue(long folderId, JqValue data) {
-        return workService.callInNewTransaction(() -> {
+        RootCreation created = workService.callInNewTransaction(() -> {
             FolderEntity folder = em.createQuery(
                     "SELECT f FROM folder f JOIN FETCH f.group g LEFT JOIN FETCH g.sources LEFT JOIN FETCH g.root WHERE f.id = :id",
                     FolderEntity.class
             ).setParameter("id", folderId).getSingleResult();
-            ValueEntity newValue = create(new ValueEntity(folder, folder.group.root, data));
+            ValueEntity newValue = persistOrMerge(new ValueEntity(folder, folder.group.root, data));
 
             ProcessingEntity tracking = new ProcessingEntity(folder.id, null, newValue.id);
             tracking.persist();
@@ -129,32 +1246,137 @@ public class ValueService implements ValueServiceInterface {
                     .map(node -> new Work(node, new ArrayList<>(node.sources), List.of(newValue.id)))
                     .toList();
 
+            Set<Long> ephemeralNodeIds = Collections.emptySet();
+            Set<Long> evictableNodeIds = Collections.emptySet();
+            UploadNodeGraph nodeGraph = null;
             if (works.isEmpty()) {
                 tracking.completed = true;
             } else {
-                processingService.createForIngestion(folder.group.root.id, newValue.id, folder.name);
-                workService.create(works);
+                nodeGraph = buildUploadNodeGraph(folder);
+                // Pre-compute ancestor node IDs while the Hibernate session is open,
+                // before registering trackers and enqueueing post-commit.
+                for (Work work : works) {
+                    if (nodeGraph != null && work.getActiveNodes().size() == 1) {
+                        Long activeId = work.getActiveNodes().iterator().next().id;
+                        if (activeId != null && nodeGraph.containsNode(activeId)) {
+                            work.setPrecomputedAncestors(nodeGraph.getAncestorNodeIds(activeId));
+                            continue;
+                        }
+                    }
+                    work.precomputeAncestors();
+                }
+                List<Object[]> nodeFlags = queryUploadNodeFlags(folder.group.id);
+                Set<Long> eph = new HashSet<>();
+                Set<Long> evict = new HashSet<>();
+                for (Object[] row : nodeFlags) {
+                    long nid = ((Number) row[0]).longValue();
+                    if (((Number) row[1]).intValue() != 0) eph.add(nid);
+                    if (((Number) row[2]).intValue() != 0) evict.add(nid);
+                }
+                ephemeralNodeIds = Collections.unmodifiableSet(eph);
+                evictableNodeIds = Collections.unmodifiableSet(evict);
             }
-            return newValue.id;
+            return new RootCreation(newValue.id, folder.group.root.id, folder.id, folder.name,
+                    works, ephemeralNodeIds, evictableNodeIds, nodeGraph);
         });
+        if (!created.works().isEmpty()) {
+            // Register in-flight upload context and tracker strictly AFTER
+            // callInNewTransaction commits, before worker threads wake up.
+            UploadContext ctx = new UploadContext(
+                    created.rootValueId(), created.rootNodeId(), created.folderId(), created.folderName(),
+                    data, created.ephemeralNodeIds(), created.evictableNodeIds(), created.nodeGraph());
+            inFlightUploads.put(created.rootValueId(), ctx);
+            uploadByValueId.put(created.rootValueId(), ctx);
+            InFlightValue rootVal = ctx.byValueId.get(created.rootValueId());
+            if (rootVal != null) {
+                onUploadValuesCommitted(ctx, List.of(rootVal));
+            }
+            processingService.createForIngestion(created.rootNodeId(), created.rootValueId(), created.folderName());
+            workService.enqueuePrecomputed(created.works());
+        } else {
+            invalidateSeriesForNode(created.rootNodeId());
+        }
+        return created.rootValueId();
+    }
+
+    /**
+     * Persists a transient ValueEntity using em.persist() (re-attaching any
+     * detached node/folder/source references via em.getReference() first).
+     * Using em.persist() instead of em.merge() for new ValueEntity instances
+     * avoids Hibernate 8's post-insert UPDATE + 2LC eviction on merged entities
+     * with @ManyToMany sources, keeping both the entity and its lazy data
+     * cached in the 2LC (HHH-20773).
+     */
+    private ValueEntity persistOrMerge(ValueEntity value) {
+        if (value.isPersistent()) {
+            return value;
+        }
+        if (value.id == null) {
+            if (value.node != null && value.node.id != null && !em.contains(value.node)) {
+                value.node = em.getReference(NodeEntity.class, value.node.id);
+            }
+            if (value.folder != null && value.folder.id != null && !em.contains(value.folder)) {
+                value.folder = em.getReference(FolderEntity.class, value.folder.id);
+            }
+            if (value.sources != null && !value.sources.isEmpty()) {
+                boolean needsReattach = false;
+                for (int i = 0, size = value.sources.size(); i < size; i++) {
+                    ValueEntity s = value.sources.get(i);
+                    if (s != null && s.id != null && !em.contains(s)) {
+                        needsReattach = true;
+                        break;
+                    }
+                }
+                if (needsReattach) {
+                    List<ValueEntity> managedSources = new ArrayList<>(value.sources.size());
+                    for (int i = 0, size = value.sources.size(); i < size; i++) {
+                        ValueEntity s = value.sources.get(i);
+                        if (s != null && s.id != null && !em.contains(s)) {
+                            managedSources.add(em.getReference(ValueEntity.class, s.id));
+                        } else {
+                            managedSources.add(s);
+                        }
+                    }
+                    value.sources = managedSources;
+                }
+            }
+            em.persist(value);
+            return value;
+        }
+        return em.merge(value);
     }
 
     @Transactional
     public ValueEntity create(ValueEntity value){
-        if(!value.isPersistent()){
-            value = em.merge(value);
-        }
-        return value;
+        ValueEntity persisted = persistOrMerge(value);
+        invalidateSeriesNodeOnCommit(persisted != null && persisted.node != null ? persisted.node.getId() : null);
+        return persisted;
     }
 
     @Transactional
     public List<ValueEntity> createAll(List<ValueEntity> values){
+        List<ValueEntity> result = createAllForWork(values);
+        if (!values.isEmpty()) {
+            Set<Long> nodeIds = new HashSet<>(4);
+            for (ValueEntity v : values) {
+                if (v != null && v.node != null && v.node.getId() != null) {
+                    nodeIds.add(v.node.getId());
+                }
+            }
+            invalidateSeriesNodesOnCommit(nodeIds);
+        }
+        return result;
+    }
+
+    /**
+     * Persists values inside {@link WorkService} where post-commit RD series cache
+     * write-through or invalidation is coordinated strictly after transaction commit.
+     */
+    @Transactional
+    List<ValueEntity> createAllForWork(List<ValueEntity> values){
         List<ValueEntity> result = new ArrayList<>(values.size());
         for (ValueEntity value : values) {
-            if(!value.isPersistent()){
-                value = em.merge(value);
-            }
-            result.add(value);
+            result.add(persistOrMerge(value));
         }
         for (int i = 0; i < values.size(); i++) {
             values.get(i).id = result.get(i).id;
@@ -185,15 +1407,18 @@ public class ValueService implements ValueServiceInterface {
 
     @Transactional
     public void delete(ValueEntity value){
-        if(value.id != null && ValueEntity.findById(value.id) != null){
-            List<ValueEntity> dependents = getDependentValues(value);
+        ValueEntity managed = value.id != null ? ValueEntity.findById(value.id) : null;
+        if(managed != null){
+            Long nodeId = managed.node != null ? managed.node.getId() : null;
+            List<ValueEntity> dependents = getDependentValues(managed);
             for(ValueEntity dependent : dependents){
                 long parentCount = EdgeQueries.getParentCount(em, "value_edge", dependent.id);
                 if(parentCount <= 1){
                     delete(dependent);
                 }
             }
-            deleteValueAndEdges(value.id);
+            deleteValueAndEdges(managed.id);
+            invalidateSeriesNodeOnCommit(nodeId);
         }
     }
 
@@ -206,6 +1431,7 @@ public class ValueService implements ValueServiceInterface {
                 .setParameter("fid", folderId).executeUpdate();
         em.createNativeQuery("DELETE FROM value WHERE folder_id = :fid")
                 .setParameter("fid", folderId).executeUpdate();
+        invalidateAllSeriesOnCommit();
     }
 
 
@@ -216,7 +1442,7 @@ public class ValueService implements ValueServiceInterface {
     @Transactional
     public Value get(Long id){
         CycleAvoidingContext ctx = new CycleAvoidingContext();
-        return apiMapper.toValue(byId(id), ctx);
+        return toValueWithEphemeral(byId(id), ctx);
     }
 
     /**
@@ -225,6 +1451,12 @@ public class ValueService implements ValueServiceInterface {
      */
     @Transactional
     public JqValue getValueData(Long id) {
+        if (id != null && !inFlightEphemeralData.isEmpty()) {
+            JqValue ephemeral = inFlightEphemeralData.get(id);
+            if (ephemeral != null) {
+                return ephemeral;
+            }
+        }
         ValueEntity value = ValueEntity.findById(id);
         if (value == null) return null;
         // Access data within the transaction to initialize the lazy proxy
@@ -248,13 +1480,14 @@ public class ValueService implements ValueServiceInterface {
                 """
                 WITH RECURSIVE sourceRecursive (v_id) AS (
                     SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
-                    UNION ALL
+                    UNION
                     SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr
                     ON ve.parent_id = sr.v_id
                 )
-                SELECT distinct v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id
+                SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id
                 """
-        ).setParameter("rootId", root.id).getResultList();
+        ).setFlushMode(FlushModeType.COMMIT)
+         .setParameter("rootId", root.id).getResultList();
         List<Long> longIds = ids.stream().map(Number::longValue).toList();
         return em.unwrap(Session.class).findMultiple(ValueEntity.class, longIds);
     }
@@ -296,51 +1529,439 @@ public class ValueService implements ValueServiceInterface {
     public record GroupRangeValue(long groupId,long domainId,long rangeId, JqValue rangeValue){}
 
 
+    private boolean queryHasAnyValueForNode(long nodeId) {
+        List<?> found = em.createNativeQuery("SELECT 1 FROM value WHERE node_id = :nodeId LIMIT 1")
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("nodeId", nodeId)
+                .getResultList();
+        return !found.isEmpty();
+    }
+
+    public boolean hasAnyValueForNode(long nodeId) {
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope == null) {
+            return queryHasAnyValueForNode(nodeId);
+        }
+        Boolean cached = nodeHasAnyValueCache.get(nodeId);
+        if (cached != null) {
+            return cached;
+        }
+        long invEpochBefore;
+        long nodeVerBefore;
+        synchronized (seriesInstallLock) {
+            cached = nodeHasAnyValueCache.get(nodeId);
+            if (cached != null) {
+                return cached;
+            }
+            activeSeriesLoads.incrementAndGet();
+            invEpochBefore = globalSeriesInvalidationEpoch.get();
+            nodeVerBefore = nodeVersionLocked(nodeId);
+        }
+        boolean exists;
+        try {
+            exists = queryHasAnyValueForNode(nodeId);
+        } finally {
+            activeSeriesLoads.decrementAndGet();
+        }
+        boolean canInstall = !db.isSQLite() || globalSeriesCommitCounter.get() == scope.startCommitCounter();
+        if (canInstall) {
+            synchronized (seriesInstallLock) {
+                if (globalSeriesInvalidationEpoch.get() == invEpochBefore
+                        && nodeVersionLocked(nodeId) == nodeVerBefore) {
+                    if (nodeHasAnyValueCache.size() >= NODE_HAS_VALUE_CACHE_MAX_ENTRIES) {
+                        nodeHasAnyValueCache.clear();
+                    }
+                    nodeHasAnyValueCache.put(nodeId, exists);
+                }
+            }
+        }
+        return exists;
+    }
+
+    /**
+     * Fast existence check: returns true if any value in {@code parents} has at
+     * least one descendant (or is itself) from {@code targetNode}. Avoids entity
+     * hydration and uses DAG-pruned CTE traversal when targetNode traces back to
+     * the parent node in the node graph.
+     */
+    public boolean hasDescendantValue(Collection<ValueEntity> parents, NodeEntity targetNode) {
+        if (parents == null || parents.isEmpty() || targetNode == null || targetNode.id == null) {
+            return false;
+        }
+        List<Long> parentIds = new ArrayList<>(parents.size());
+        Long commonParentNodeId = null;
+        boolean sameParentNode = true;
+        for (ValueEntity p : parents) {
+            if (p == null || p.id == null) continue;
+            if (p.node != null && targetNode.id.equals(p.node.getId())) {
+                return true;
+            }
+            parentIds.add(p.id);
+            Long pNodeId = p.node != null ? p.node.getId() : null;
+            if (commonParentNodeId == null) {
+                commonParentNodeId = pNodeId;
+            } else if (!commonParentNodeId.equals(pNodeId)) {
+                sameParentNode = false;
+            }
+        }
+        if (parentIds.isEmpty()) {
+            return false;
+        }
+        UploadContext inFlight = getActiveUploadForValues(parents);
+        if (inFlight != null) {
+            if (!inFlight.hasValuesForNode(targetNode.id)) {
+                return false;
+            }
+            long targetId = targetNode.id;
+            ArrayDeque<Long> queue = new ArrayDeque<>();
+            Set<Long> visited = new HashSet<>();
+            for (Long pid : parentIds) {
+                List<Long> children = inFlight.childrenByParentId.get(pid);
+                if (children != null) {
+                    for (Long cid : children) {
+                        if (visited.add(cid)) {
+                            queue.add(cid);
+                        }
+                    }
+                }
+            }
+            while (!queue.isEmpty()) {
+                long vid = queue.poll();
+                InFlightValue iv = inFlight.byValueId.get(vid);
+                if (iv != null && iv.nodeId == targetId) {
+                    return true;
+                }
+                List<Long> children = inFlight.childrenByParentId.get(vid);
+                if (children != null) {
+                    for (Long cid : children) {
+                        if (visited.add(cid)) {
+                            queue.add(cid);
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        Set<Long> allowedNodeIds = sameParentNode ? computeAllowedNodeIds(commonParentNodeId, List.of(targetNode.id)) : null;
+        List<?> found;
+        if (allowedNodeIds != null) {
+            found = em.createNativeQuery("""
+                    WITH RECURSIVE sourceRecursive (v_id) AS (
+                        SELECT ve.child_id FROM value_edge ve
+                        JOIN value v ON v.id = ve.child_id
+                        WHERE ve.parent_id IN (:parentIds) AND v.node_id IN (:allowedNodeIds)
+                        UNION
+                        SELECT ve.child_id FROM value_edge ve
+                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                        JOIN value v ON v.id = ve.child_id
+                        WHERE v.node_id IN (:allowedNodeIds)
+                    )
+                    SELECT 1 FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId LIMIT 1
+                    """)
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("parentIds", parentIds)
+                    .setParameter("allowedNodeIds", allowedNodeIds)
+                    .setParameter("nodeId", targetNode.id)
+                    .getResultList();
+        } else {
+            found = em.createNativeQuery("""
+                    WITH RECURSIVE sourceRecursive (v_id) AS (
+                        SELECT ve.child_id FROM value_edge ve WHERE ve.parent_id IN (:parentIds)
+                        UNION
+                        SELECT ve.child_id FROM value_edge ve JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                    )
+                    SELECT 1 FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId LIMIT 1
+                    """)
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("parentIds", parentIds)
+                    .setParameter("nodeId", targetNode.id)
+                    .getResultList();
+        }
+        return !found.isEmpty();
+    }
+
+    /**
+     * Batch-fetch descendant values for multiple parent values and multiple target
+     * nodes in a single recursive CTE query + single 2LC-backed findMultiple() call.
+     * Returns a map of parentValueId -> (targetNodeId -> List<ValueEntity>).
+     */
+    @Transactional
+    @SuppressWarnings("unchecked")
+    public Map<Long, Map<Long, List<ValueEntity>>> getDescendantsByParentAndNodes(
+            Collection<ValueEntity> parents, Collection<NodeEntity> targetNodes) {
+        if (parents == null || parents.isEmpty() || targetNodes == null || targetNodes.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        List<Long> parentIds = new ArrayList<>(parents.size());
+        Long commonParentNodeId = null;
+        boolean sameParentNode = true;
+        for (ValueEntity p : parents) {
+            if (p == null || p.id == null) continue;
+            parentIds.add(p.id);
+            Long pNodeId = p.node != null ? p.node.getId() : null;
+            if (commonParentNodeId == null) {
+                commonParentNodeId = pNodeId;
+            } else if (!commonParentNodeId.equals(pNodeId)) {
+                sameParentNode = false;
+            }
+        }
+        List<Long> targetNodeIds = new ArrayList<>(targetNodes.size());
+        for (NodeEntity n : targetNodes) {
+            if (n != null && n.getId() != null) {
+                targetNodeIds.add(n.getId());
+            }
+        }
+        if (parentIds.isEmpty() || targetNodeIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        UploadContext inFlight = getActiveUploadForValues(parents);
+        if (inFlight != null) {
+            Map<Long, NodeEntity> targetNodeMap = new HashMap<>(targetNodeIds.size() * 2);
+            boolean anyTargetPresent = false;
+            for (NodeEntity n : targetNodes) {
+                if (n != null && n.getId() != null) {
+                    targetNodeMap.put(n.getId(), n);
+                    if (inFlight.hasValuesForNode(n.getId())) {
+                        anyTargetPresent = true;
+                    }
+                }
+            }
+            if (!anyTargetPresent) {
+                return Collections.emptyMap();
+            }
+            Map<Long, Map<Long, List<ValueEntity>>> result = new HashMap<>();
+            for (Long parentId : parentIds) {
+                List<Long> rootChildren = inFlight.childrenByParentId.get(parentId);
+                if (rootChildren == null || rootChildren.isEmpty()) {
+                    continue;
+                }
+                ArrayDeque<Long> queue = new ArrayDeque<>(rootChildren.size());
+                Set<Long> visited = new HashSet<>();
+                for (Long cid : rootChildren) {
+                    if (visited.add(cid)) {
+                        queue.add(cid);
+                    }
+                }
+                Map<Long, List<InFlightValue>> matchedByNode = null;
+                while (!queue.isEmpty()) {
+                    long vid = queue.poll();
+                    InFlightValue iv = inFlight.byValueId.get(vid);
+                    if (iv != null && targetNodeMap.containsKey(iv.nodeId)) {
+                        if (matchedByNode == null) {
+                            matchedByNode = new HashMap<>();
+                        }
+                        matchedByNode.computeIfAbsent(iv.nodeId, _ -> new ArrayList<>()).add(iv);
+                    }
+                    List<Long> children = inFlight.childrenByParentId.get(vid);
+                    if (children != null) {
+                        for (Long cid : children) {
+                            if (visited.add(cid)) {
+                                queue.add(cid);
+                            }
+                        }
+                    }
+                }
+                if (matchedByNode != null) {
+                    Map<Long, List<ValueEntity>> byNode = new HashMap<>(matchedByNode.size() * 2);
+                    for (Map.Entry<Long, List<InFlightValue>> entry : matchedByNode.entrySet()) {
+                        List<InFlightValue> list = entry.getValue();
+                        if (list.size() > 1) {
+                            list.sort(Comparator.comparingInt((InFlightValue a) -> a.idx).thenComparingLong(a -> a.id));
+                        }
+                        NodeEntity targetNode = targetNodeMap.get(entry.getKey());
+                        List<ValueEntity> entities = new ArrayList<>(list.size());
+                        for (InFlightValue iv : list) {
+                            entities.add(createDetachedValueEntity(iv, targetNode));
+                        }
+                        byNode.put(entry.getKey(), entities);
+                    }
+                    result.put(parentId, byNode);
+                }
+            }
+            return result;
+        }
+        Set<Long> allowedNodeIds = sameParentNode ? computeAllowedNodeIds(commonParentNodeId, targetNodeIds) : null;
+        List<Object[]> rows;
+        if (allowedNodeIds != null) {
+            rows = em.createNativeQuery("""
+                    WITH RECURSIVE sourceRecursive (root_vid, v_id) AS (
+                        SELECT ve.parent_id, ve.child_id FROM value_edge ve
+                        JOIN value v ON v.id = ve.child_id
+                        WHERE ve.parent_id IN (:parentIds) AND v.node_id IN (:allowedNodeIds)
+                        UNION
+                        SELECT sr.root_vid, ve.child_id FROM value_edge ve
+                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                        JOIN value v ON v.id = ve.child_id
+                        WHERE v.node_id IN (:allowedNodeIds)
+                    )
+                    SELECT sr.root_vid, v.id, v.node_id FROM value v
+                    JOIN sourceRecursive sr ON v.id = sr.v_id
+                    WHERE v.node_id IN (:targetNodeIds)
+                    ORDER BY v.idx ASC, v.id ASC
+                    """)
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("parentIds", parentIds)
+                    .setParameter("allowedNodeIds", allowedNodeIds)
+                    .setParameter("targetNodeIds", targetNodeIds)
+                    .getResultList();
+        } else {
+            rows = em.createNativeQuery("""
+                    WITH RECURSIVE sourceRecursive (root_vid, v_id) AS (
+                        SELECT ve.parent_id, ve.child_id FROM value_edge ve
+                        WHERE ve.parent_id IN (:parentIds)
+                        UNION
+                        SELECT sr.root_vid, ve.child_id FROM value_edge ve
+                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                    )
+                    SELECT sr.root_vid, v.id, v.node_id FROM value v
+                    JOIN sourceRecursive sr ON v.id = sr.v_id
+                    WHERE v.node_id IN (:targetNodeIds)
+                    ORDER BY v.idx ASC, v.id ASC
+                    """)
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("parentIds", parentIds)
+                    .setParameter("targetNodeIds", targetNodeIds)
+                    .getResultList();
+        }
+        if (rows.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Set<Long> distinctIds = new LinkedHashSet<>(rows.size());
+        for (Object[] row : rows) {
+            distinctIds.add(((Number) row[1]).longValue());
+        }
+        Map<Long, ValueEntity> byId = new HashMap<>(distinctIds.size() * 2);
+        for (ValueEntity ve : hydrateFallbackEntities(em.unwrap(Session.class).findMultiple(ValueEntity.class, new ArrayList<>(distinctIds)))) {
+            if (ve != null) {
+                byId.put(ve.id, ve);
+            }
+        }
+        Map<Long, Map<Long, List<ValueEntity>>> result = new HashMap<>();
+        for (Object[] row : rows) {
+            long parentId = ((Number) row[0]).longValue();
+            long valueId = ((Number) row[1]).longValue();
+            long nodeId = ((Number) row[2]).longValue();
+            ValueEntity ve = byId.get(valueId);
+            if (ve != null) {
+                result.computeIfAbsent(parentId, k -> new HashMap<>())
+                        .computeIfAbsent(nodeId, k -> new ArrayList<>())
+                        .add(ve);
+            }
+        }
+        return result;
+    }
+
     public HashedLists<JqValue,GroupRangeValue> getRangeValueForDistinctDomainValues(long rangeNodeId, long domainNodeId, JqValue minDomainValue,JqValue maxDomainValue, long fingerprintId, JqValue fingerprintValue, long groupNodeId){
         HashedLists<JqValue,GroupRangeValue> rtrn = new HashedLists<>();
 
-        String sql = """
-            with recursive fingerprint_ancestors(vid,nid) as (
-            select v.id as vid, v.node_id as nid
-            from value v where v.node_id = :fingerprintId and v.data = :fingerprintValue
-            union
-            select v.id as vid, v.node_id as nid
-            from value v join value_edge ve on v.id = ve.parent_id join fingerprint_ancestors a on a.vid = ve.child_id
-            where a.nid <> :groupNodeId
-            ),
-            descendant(vid,nid,gid,data) as (
-              select fa.vid,fa.nid,fa.vid,null::jsonb from fingerprint_ancestors fa where fa.nid = :groupNodeId
+        // Start from rangeNodeId (e.g. existing detection values — typically a handful
+        // of rows) and walk up to groupNodeId, then narrow by [minValue, maxValue] on
+        // domainNodeId BEFORE verifying fingerprintId. This avoids walking up thousands
+        // of historical matching fingerprints across multi-schema combiner trees just to
+        // find a few detections in the active window.
+        byte[] fpBytes = JqValues.serializeToBytes(fingerprintValue);
+        Set<Long> allowedRangeAncNodeIds = computeAllowedAncestorNodeIds(groupNodeId, rangeNodeId);
+        Set<Long> allowedDomainDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, domainNodeId);
+        Set<Long> allowedFpDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, fingerprintId);
+
+        String rangeAncFilter = allowedRangeAncNodeIds != null ? " and v.node_id in (:allowedRangeAncNodeIds)" : "";
+        String domainDescWhere = domainNodeId == groupNodeId
+                ? "where 1 = 0"
+                : (allowedDomainDescNodeIds != null ? "where v.node_id in (:allowedDomainDescNodeIds)" : "");
+        String fpDescWhere = fingerprintId == groupNodeId
+                ? "where 1 = 0"
+                : (allowedFpDescNodeIds != null ? "where v.node_id in (:allowedFpDescNodeIds)" : "");
+
+        String sql = ("""
+            with recursive range_ancestors(vid, nid, rid) as (
+              select v.id, v.node_id, v.id
+              from value v where v.node_id = :rangeNodeId
               union
-              select v.id,v.node_id,r.gid, /*START_SORTABLE_DATA*/ convert_from(v.data,'UTF-8')::jsonb /*END_SORTABLE_DATA*/ 
-              from value v join value_edge ve on v.id = ve.child_id join descendant r on r.vid = ve.parent_id
-              where r.nid <> :domainNodeId -- not sure about this where clause, might need to remove it
+              select v.id, v.node_id, a.rid
+              from value v join value_edge ve on v.id = ve.parent_id join range_ancestors a on a.vid = ve.child_id
+              where a.nid <> :groupNodeId RANGE_ANC_FILTER
+            ),
+            group_ranges(gid, gnid, rid) as materialized (
+              select vid, nid, rid from range_ancestors where nid = :groupNodeId
+            ),
+            domain_desc(vid, nid, gid, gnid) as (
+              select gid, gnid, gid, gnid from group_ranges
+              union
+              select v.id, v.node_id, d.gid, d.gnid
+              from value v join value_edge ve on v.id = ve.child_id join domain_desc d on d.vid = ve.parent_id
+              DOMAIN_DESC_WHERE
+            ),
+            domain_values(gid, gnid, did, ddata) as materialized (
+              select d.gid, d.gnid, d.vid, vd.data
+              from domain_desc d
+              join value vd on vd.id = d.vid and vd.node_id = :domainNodeId
+              where d.nid = :domainNodeId
+            ),
+            matched_groups(gid, gnid, did, ddata) as materialized (
+              select gid, gnid, did, ddata
+              from domain_values
+              where /*START_WHERE*/ convert_from(ddata,'UTF-8')::jsonb >= convert_from(:minValue, 'UTF-8')::jsonb
+                and convert_from(ddata,'UTF-8')::jsonb <= convert_from(:maxValue, 'UTF-8')::jsonb /*END_WHERE*/
+            ),
+            fp_desc(vid, nid, gid) as (
+              select gid, gnid, gid from matched_groups
+              union
+              select v.id, v.node_id, f.gid
+              from value v join value_edge ve on v.id = ve.child_id join fp_desc f on f.vid = ve.parent_id
+              FP_DESC_WHERE
             )
-            select d.data, jsonb_agg(jsonb_build_object('gid',d.gid,'did',d.vid,'rid',r.vid,'r',json(r.data))) 
-              from descendant d join descendant r on d.gid = r.gid and d.nid = :domainNodeId and r.nid = :rangeNodeId
-            where d.data >= convert_from(:minValue, 'UTF-8')::jsonb and d.data <= convert_from(:maxValue, 'UTF-8')::jsonb
-            group by d.data
-            """;
+            select /*START_SORTABLE_DATA*/ convert_from(mg.ddata,'UTF-8')::jsonb /*END_SORTABLE_DATA*/ as ddata,
+                   jsonb_agg(jsonb_build_object('gid',mg.gid,'did',mg.did,'rid',gr.rid,'r',/*START_RANGE_DATA*/ convert_from(vr.data,'UTF-8')::jsonb /*END_RANGE_DATA*/))
+              from matched_groups mg
+              join group_ranges gr on gr.gid = mg.gid
+              join value vr on vr.id = gr.rid and vr.node_id = :rangeNodeId
+            where exists (
+              select 1 from fp_desc f join value vf on vf.id = f.vid and vf.node_id = :fingerprintId
+              where f.gid = mg.gid and f.nid = :fingerprintId and vf.data = :fingerprintValue
+            )
+            group by 1
+            """)
+                .replace("RANGE_ANC_FILTER", rangeAncFilter)
+                .replace("DOMAIN_DESC_WHERE", domainDescWhere)
+                .replace("FP_DESC_WHERE", fpDescWhere);
         if(db.isSQLite()){
-            sql = sql.replace("convert_from","json").replace(", 'UTF-8')::jsonb",")").replace(",'UTF-8')::jsonb","))");
+            sql = sql.replace("convert_from(","json(cast(").replace(", 'UTF-8')::jsonb"," as text))").replace(",'UTF-8')::jsonb"," as text))");
             sql = sql.replace("jsonb_agg","json_group_array");
             sql = sql.replace("jsonb_build_object","jsonb_object");
             sql = sql.replace("jsonb_typeof","json_type");
-            sql = sql.replace("null::jsonb","null");
-            sql = sql.replace("where d.data","where json(d.data)").replace(" and d.data"," and json(d.data)");
+            String sqliteSortable = " case when json_type(json(cast(mg.ddata as text))) in ('integer','real') then json(cast(mg.ddata as text))+0 else json(cast(mg.ddata as text)) end ";
             int startIdx = sql.indexOf("START_SORTABLE_DATA*/ ")+"START_SORTABLE_DATA*/ ".length();
             int endIdx = sql.indexOf("/*END_SORTABLE_DATA");
-            sql = sql.substring(0,startIdx)+" case when json_type(json(cast(v.data as text))) in ('integer','real') then json(cast(v.data as text))+0 else json(cast(v.data as text)) end "+sql.substring(endIdx);
+            sql = sql.substring(0,startIdx)+sqliteSortable+sql.substring(endIdx);
+            int wStart = sql.indexOf("START_WHERE*/ ")+"START_WHERE*/ ".length();
+            int wEnd = sql.indexOf("/*END_WHERE");
+            sql = sql.substring(0,wStart)
+                    +" json_extract(cast(ddata as text), '$') >= json_extract(cast(:minValue as text), '$') and json_extract(cast(ddata as text), '$') <= json_extract(cast(:maxValue as text), '$') "
+                    +sql.substring(wEnd);
+            int rStartIdx = sql.indexOf("START_RANGE_DATA*/ ")+"START_RANGE_DATA*/ ".length();
+            int rEndIdx = sql.indexOf("/*END_RANGE_DATA");
+            sql = sql.substring(0,rStartIdx)+" json(cast(vr.data as text)) "+sql.substring(rEndIdx);
         }
         var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
         query
+                .setFlushMode(FlushModeType.COMMIT)
                 .setParameter("rangeNodeId", rangeNodeId)
                 .setParameter("domainNodeId", domainNodeId)
                 .setParameter("minValue", JqValues.serializeToBytes(minDomainValue))
                 .setParameter("maxValue", JqValues.serializeToBytes(maxDomainValue))
                 .setParameter("fingerprintId", fingerprintId)
-                .setParameter("fingerprintValue", JqValues.serializeToBytes(fingerprintValue))
+                .setParameter("fingerprintValue", fpBytes)
                 .setParameter("groupNodeId", groupNodeId)
                 ;
+        if (allowedRangeAncNodeIds != null) {
+            query.setParameter("allowedRangeAncNodeIds", allowedRangeAncNodeIds);
+        }
+        if (domainNodeId != groupNodeId && allowedDomainDescNodeIds != null) {
+            query.setParameter("allowedDomainDescNodeIds", allowedDomainDescNodeIds);
+        }
+        if (fingerprintId != groupNodeId && allowedFpDescNodeIds != null) {
+            query.setParameter("allowedFpDescNodeIds", allowedFpDescNodeIds);
+        }
 
         query.getResultStream().forEach(ary->{
             JqValue key = JqValues.parse(ary[0].toString());
@@ -358,6 +1979,268 @@ public class ValueService implements ValueServiceInterface {
         return  rtrn;
     }
     /**
+     * Cache-backed variant of {@link #getRangeValueForDistinctDomainValues(long, long, JqValue, long, JqValue, long, int, int)}
+     * for {@link WorkService}-managed change detection. Uses an in-memory write-through
+     * domain-ordered series cache when eligible, falling back to live SQL otherwise.
+     */
+    public HashedLists<JqValue, GroupRangeValue> getRangeValueForDistinctDomainValuesCached(
+            long rangeNodeId, long domainNodeId, JqValue domainValue,
+            long fingerprintId, JqValue fingerprintValue, long groupNodeId,
+            int before, int after) {
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope == null || domainValue == null || fingerprintValue == null) {
+            return getRangeValueForDistinctDomainValues(
+                    rangeNodeId, domainNodeId, domainValue, fingerprintId, fingerprintValue, groupNodeId, before, after);
+        }
+        long scopeStartCommit = scope.startCommitCounter();
+        SeriesKey key = new SeriesKey(rangeNodeId, domainNodeId, fingerprintId, fingerprintValue, groupNodeId);
+        CachedSeries cached = seriesCache.get(key);
+        if (cached != null) {
+            return cached.slice(domainValue, before, after);
+        }
+
+        long invalidationEpochBefore;
+        long rVerBefore;
+        long dVerBefore;
+        long fVerBefore;
+        long gVerBefore;
+        synchronized (seriesInstallLock) {
+            cached = seriesCache.get(key);
+            if (cached != null) {
+                return cached.slice(domainValue, before, after);
+            }
+            activeSeriesLoads.incrementAndGet();
+            invalidationEpochBefore = globalSeriesInvalidationEpoch.get();
+            rVerBefore = nodeVersionLocked(rangeNodeId);
+            dVerBefore = nodeVersionLocked(domainNodeId);
+            fVerBefore = nodeVersionLocked(fingerprintId);
+            gVerBefore = nodeVersionLocked(groupNodeId);
+        }
+
+        CachedSeries loaded;
+        try {
+            loaded = loadFullSeriesFromDb(key);
+        } finally {
+            activeSeriesLoads.decrementAndGet();
+        }
+
+        boolean canInstall = !db.isSQLite() || globalSeriesCommitCounter.get() == scopeStartCommit;
+        if (canInstall) {
+            synchronized (seriesInstallLock) {
+                if (globalSeriesInvalidationEpoch.get() == invalidationEpochBefore
+                        && nodeVersionLocked(rangeNodeId) == rVerBefore
+                        && nodeVersionLocked(domainNodeId) == dVerBefore
+                        && nodeVersionLocked(fingerprintId) == fVerBefore
+                        && nodeVersionLocked(groupNodeId) == gVerBefore
+                        && !seriesCache.containsKey(key)) {
+                    seriesCache.put(key, loaded);
+                    seriesInsertionOrder.add(key);
+                    linkSeriesKeyLocked(rangeNodeId, key);
+                    linkSeriesKeyLocked(domainNodeId, key);
+                    linkSeriesKeyLocked(fingerprintId, key);
+                    linkSeriesKeyLocked(groupNodeId, key);
+                    totalCachedSeriesPoints += loaded.size();
+                    evictSeriesIfOverLimitLocked(key);
+                }
+            }
+        }
+        return loaded.slice(domainValue, before, after);
+    }
+
+    private record DomainSeriesQueryPlan(
+            String cteSql,
+            boolean rangeFirst,
+            Set<Long> allowedRangeAncNodeIds,
+            Set<Long> allowedFpDescNodeIds,
+            Set<Long> allowedDomainDescNodeIds,
+            Set<Long> allowedFpAncNodeIds,
+            Set<Long> allowedDescNodeIds
+    ) {}
+
+    private DomainSeriesQueryPlan buildDomainGroupedSeriesPlan(
+            long rangeNodeId, long domainNodeId, long fingerprintId, long groupNodeId) {
+        Set<Long> allowedFpAncNodeIds = computeAllowedAncestorNodeIds(groupNodeId, fingerprintId);
+        Set<Long> allowedRangeAncNodeIds = computeAllowedAncestorNodeIds(groupNodeId, rangeNodeId);
+        // When the range node has strictly fewer ancestor node types to groupNodeId than the
+        // fingerprint node (e.g. multi-schema combiner trees above fingerprint where each run's
+        // datasets all share a run-level fingerprint while each RD range node only exists on a
+        // subset of datasets), start from rangeNodeId -> groupNodeId before verifying fingerprint.
+        if (allowedRangeAncNodeIds != null && allowedFpAncNodeIds != null
+                && allowedRangeAncNodeIds.size() < allowedFpAncNodeIds.size()) {
+            Set<Long> allowedFpDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, fingerprintId);
+            Set<Long> allowedDomainDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, domainNodeId);
+            String rangeAncFilter = " and v.node_id in (:allowedRangeAncNodeIds)";
+            String fpDescWhere = fingerprintId == groupNodeId
+                    ? "where 1 = 0"
+                    : (allowedFpDescNodeIds != null ? "where v.node_id in (:allowedFpDescNodeIds)" : "");
+            String domainDescWhere = domainNodeId == groupNodeId
+                    ? "where 1 = 0"
+                    : (allowedDomainDescNodeIds != null ? "where v.node_id in (:allowedDomainDescNodeIds)" : "");
+            String cteSql = ("""
+                with recursive range_ancestors(vid, nid, rid) as (
+                  select v.id, v.node_id, v.id
+                  from value v where v.node_id = :rangeNodeId
+                  union
+                  select v.id, v.node_id, a.rid
+                  from value v join value_edge ve on v.id = ve.parent_id join range_ancestors a on a.vid = ve.child_id
+                  where a.nid <> :groupNodeId RANGE_ANC_FILTER
+                ),
+                group_ranges(gid, gnid, rid) as materialized (
+                  select vid, nid, rid from range_ancestors where nid = :groupNodeId
+                ),
+                fp_desc(vid, nid, gid) as (
+                  select gid, gnid, gid from group_ranges
+                  union
+                  select v.id, v.node_id, f.gid
+                  from value v join value_edge ve on v.id = ve.child_id join fp_desc f on f.vid = ve.parent_id
+                  FP_DESC_WHERE
+                ),
+                matched_groups(gid, gnid) as materialized (
+                  select distinct gr.gid, gr.gnid
+                  from group_ranges gr
+                  where exists (
+                    select 1 from fp_desc f join value vf on vf.id = f.vid and vf.node_id = :fingerprintId
+                    where f.gid = gr.gid and f.nid = :fingerprintId and vf.data = :fingerprintValue
+                  )
+                ),
+                domain_desc(vid, nid, gid) as (
+                  select gid, gnid, gid from matched_groups
+                  union
+                  select v.id, v.node_id, d.gid
+                  from value v join value_edge ve on v.id = ve.child_id join domain_desc d on d.vid = ve.parent_id
+                  DOMAIN_DESC_WHERE
+                ),
+                domain_grouped(domain, data) as materialized (
+                  select /*START_SORTABLE_DATA*/ convert_from(vd.data,'UTF-8')::jsonb /*END_SORTABLE_DATA*/ as domain,
+                         jsonb_agg(jsonb_build_object('gid',d.gid,'did',d.vid,'rid',gr.rid,'r',/*START_RANGE_DATA*/ convert_from(vr.data,'UTF-8')::jsonb /*END_RANGE_DATA*/))
+                  from domain_desc d
+                  join group_ranges gr on gr.gid = d.gid
+                  join value vd on vd.id = d.vid and vd.node_id = :domainNodeId
+                  join value vr on vr.id = gr.rid and vr.node_id = :rangeNodeId
+                  where d.nid = :domainNodeId and vd.data is not null
+                  group by 1
+                )
+                """)
+                    .replace("RANGE_ANC_FILTER", rangeAncFilter)
+                    .replace("FP_DESC_WHERE", fpDescWhere)
+                    .replace("DOMAIN_DESC_WHERE", domainDescWhere);
+            return new DomainSeriesQueryPlan(cteSql, true,
+                    allowedRangeAncNodeIds, allowedFpDescNodeIds, allowedDomainDescNodeIds, null, null);
+        }
+
+        Set<Long> allowedDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, domainNodeId, rangeNodeId);
+        String ancFilter = allowedFpAncNodeIds != null ? " and v.node_id in (:allowedAncNodeIds)" : "";
+        String descWhere = allowedDescNodeIds != null
+                ? "where v.node_id in (:allowedDescNodeIds)"
+                : "where r.nid <> :domainNodeId -- not sure about this where clause, might need to remove it";
+        String cteSql = ("""
+            with recursive fingerprint_ancestors(vid,nid) as (
+            select v.id as vid, v.node_id as nid
+            from value v where v.node_id = :fingerprintId and v.data = :fingerprintValue
+            union
+            select v.id as vid, v.node_id as nid
+            from value v join value_edge ve on v.id = ve.parent_id join fingerprint_ancestors a on a.vid = ve.child_id
+            where a.nid <> :groupNodeId ANC_FILTER
+            ),
+            descendant(vid,nid,gid) as (
+              select fa.vid,fa.nid,fa.vid from fingerprint_ancestors fa where fa.nid = :groupNodeId
+              union
+              select v.id,v.node_id,r.gid
+              from value v join value_edge ve on v.id = ve.child_id join descendant r on r.vid = ve.parent_id
+              DESC_WHERE
+            ),
+            domain_grouped (domain,data) as materialized (
+             select /*START_SORTABLE_DATA*/ convert_from(vd.data,'UTF-8')::jsonb /*END_SORTABLE_DATA*/ as domain,
+                    jsonb_agg(jsonb_build_object('gid',d.gid,'did',d.vid,'rid',r.vid,'r',/*START_RANGE_DATA*/ convert_from(vr.data,'UTF-8')::jsonb /*END_RANGE_DATA*/))
+             from descendant d
+             join descendant r on d.gid = r.gid and d.nid = :domainNodeId and r.nid = :rangeNodeId
+             join value vd on vd.id = d.vid and vd.node_id = :domainNodeId
+             join value vr on vr.id = r.vid and vr.node_id = :rangeNodeId
+             where vd.data is not null
+             group by 1
+            )
+            """).replace("ANC_FILTER", ancFilter).replace("DESC_WHERE", descWhere);
+        return new DomainSeriesQueryPlan(cteSql, false,
+                null, null, null, allowedFpAncNodeIds, allowedDescNodeIds);
+    }
+
+    private String adaptDomainSeriesSqlForSqlite(String sql) {
+        sql = sql.replace("where domain > convert_from(:domainValue,'UTF-8')::jsonb",
+                "where json_extract(domain, '$') > json_extract(cast(:domainValue as text), '$')");
+        sql = sql.replace("where domain <= convert_from(:domainValue,'UTF-8')::jsonb",
+                "where json_extract(domain, '$') <= json_extract(cast(:domainValue as text), '$')");
+        sql = sql.replace("convert_from(","json(cast(").replace(", 'UTF-8')::jsonb"," as text))").replace(",'UTF-8')::jsonb"," as text))");
+        sql = sql.replace("jsonb_agg","json_group_array");
+        sql = sql.replace("jsonb_build_object","jsonb_object");
+        sql = sql.replace("jsonb_typeof","json_type");
+        int startIdx = sql.indexOf("START_SORTABLE_DATA*/ ")+"START_SORTABLE_DATA*/ ".length();
+        int endIdx = sql.indexOf("/*END_SORTABLE_DATA");
+        sql = sql.substring(0,startIdx)+" case when json_type(json(cast(vd.data as text))) in ('integer','real') then json(cast(vd.data as text))+0 else json(cast(vd.data as text)) end "+sql.substring(endIdx);
+        int rStartIdx = sql.indexOf("START_RANGE_DATA*/ ")+"START_RANGE_DATA*/ ".length();
+        int rEndIdx = sql.indexOf("/*END_RANGE_DATA");
+        sql = sql.substring(0,rStartIdx)+" json(cast(vr.data as text)) "+sql.substring(rEndIdx);
+        return sql;
+    }
+
+    private void bindDomainSeriesPlanParameters(
+            NativeQuery<Object[]> query, DomainSeriesQueryPlan plan,
+            long rangeNodeId, long domainNodeId, long fingerprintId, byte[] fpBytes, long groupNodeId) {
+        query
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("rangeNodeId", rangeNodeId)
+                .setParameter("domainNodeId", domainNodeId)
+                .setParameter("fingerprintId", fingerprintId)
+                .setParameter("fingerprintValue", fpBytes)
+                .setParameter("groupNodeId", groupNodeId);
+        if (plan.rangeFirst()) {
+            query.setParameter("allowedRangeAncNodeIds", plan.allowedRangeAncNodeIds());
+            if (fingerprintId != groupNodeId && plan.allowedFpDescNodeIds() != null) {
+                query.setParameter("allowedFpDescNodeIds", plan.allowedFpDescNodeIds());
+            }
+            if (domainNodeId != groupNodeId && plan.allowedDomainDescNodeIds() != null) {
+                query.setParameter("allowedDomainDescNodeIds", plan.allowedDomainDescNodeIds());
+            }
+        } else {
+            if (plan.allowedFpAncNodeIds() != null) {
+                query.setParameter("allowedAncNodeIds", plan.allowedFpAncNodeIds());
+            }
+            if (plan.allowedDescNodeIds() != null) {
+                query.setParameter("allowedDescNodeIds", plan.allowedDescNodeIds());
+            }
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private CachedSeries loadFullSeriesFromDb(SeriesKey key) {
+        byte[] fpBytes = JqValues.serializeToBytes(key.fingerprintValue);
+        DomainSeriesQueryPlan plan = buildDomainGroupedSeriesPlan(
+                key.rangeNodeId, key.domainNodeId, key.fingerprintNodeId, key.groupNodeId);
+        String sql = plan.cteSql() + "\nselect domain, data from domain_grouped order by domain asc";
+        if (db.isSQLite()) {
+            sql = adaptDomainSeriesSqlForSqlite(sql);
+        }
+        var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
+        bindDomainSeriesPlanParameters(query, plan,
+                key.rangeNodeId, key.domainNodeId, key.fingerprintNodeId, fpBytes, key.groupNodeId);
+        CachedSeries series = new CachedSeries();
+        query.getResultStream().forEach(ary -> {
+            if (ary[0] == null || ary[1] == null) {
+                return;
+            }
+            JqValue domainKey = JqValues.parse(ary[0].toString());
+            JqValue datum = JqValues.parse(ary[1].toString());
+            datum.asList().forEach(entry -> {
+                long groupId = entry.getField("gid").longValue();
+                long domainId = entry.getField("did").longValue();
+                long rangeId = entry.getField("rid").longValue();
+                JqValue value = entry.getField("r");
+                series.addIfAbsent(domainKey, new GroupRangeValue(groupId, domainId, rangeId, value));
+            });
+        });
+        return series;
+    }
+
+    /**
      * get the previous count domain valueIds closest to maxDomainValue and the associated range valueIds along with the groupBy valueId.
      * @param rangeNodeId
      * @param domainNodeId
@@ -369,28 +2252,13 @@ public class ValueService implements ValueServiceInterface {
      * @param after
      * @return
      */
+    @SuppressWarnings("unchecked")
     public HashedLists<JqValue,GroupRangeValue> getRangeValueForDistinctDomainValues(long rangeNodeId, long domainNodeId, JqValue domainValue, long fingerprintId, JqValue fingerprintValue, long groupNodeId, int before, int after){
         HashedLists<JqValue,GroupRangeValue> rtrn = new HashedLists<>();
-        String sql = """
-            with recursive fingerprint_ancestors(vid,nid) as (
-            select v.id as vid, v.node_id as nid
-            from value v where v.node_id = :fingerprintId and v.data = :fingerprintValue
-            union
-            select v.id as vid, v.node_id as nid
-            from value v join value_edge ve on v.id = ve.parent_id join fingerprint_ancestors a on a.vid = ve.child_id
-            where a.nid <> :groupNodeId
-            ),
-            descendant(vid,nid,gid,data) as (
-              select fa.vid,fa.nid,fa.vid,null::jsonb from fingerprint_ancestors fa where fa.nid = :groupNodeId
-              union
-              select v.id,v.node_id,r.gid, /*START_SORTABLE_DATA*/ convert_from(v.data,'UTF-8')::jsonb /*END_SORTABLE_DATA*/ 
-              from value v join value_edge ve on v.id = ve.child_id join descendant r on r.vid = ve.parent_id
-              where r.nid <> :domainNodeId -- not sure about this where clause, might need to remove it
-            ),
-            domain_grouped (domain,data) as (
-             select d.data, jsonb_agg(jsonb_build_object('gid',d.gid,'did',d.vid,'rid',r.vid,'r',r.data))  -- json(r.data)
-             from descendant d join descendant r on d.gid = r.gid and d.nid = :domainNodeId and r.nid = :rangeNodeId group by d.data
-            ),
+        byte[] fpBytes = JqValues.serializeToBytes(fingerprintValue);
+        DomainSeriesQueryPlan plan = buildDomainGroupedSeriesPlan(rangeNodeId, domainNodeId, fingerprintId, groupNodeId);
+        String sql = plan.cteSql() + """
+            ,
             after as (
             select domain,data from domain_grouped where domain > convert_from(:domainValue,'UTF-8')::jsonb order by domain asc limit :after
             ),
@@ -399,28 +2267,14 @@ public class ValueService implements ValueServiceInterface {
             ) select * from before union all select * from after order by domain asc
             """;
         if(db.isSQLite()){
-            sql = sql.replace("convert_from(","json(cast(").replace(", 'UTF-8')::jsonb"," as text))").replace(",'UTF-8')::jsonb"," as text))");
-            sql = sql.replace("jsonb_agg","json_group_array");
-            sql = sql.replace("jsonb_build_object","jsonb_object");
-            sql = sql.replace("jsonb_typeof","json_type");
-            sql = sql.replace("null::jsonb","null");
-            sql = sql.replace("where domain","where json(domain)");
-            int startIdx = sql.indexOf("START_SORTABLE_DATA*/ ")+"START_SORTABLE_DATA*/ ".length();
-            int endIdx = sql.indexOf("/*END_SORTABLE_DATA");
-            sql = sql.substring(0,startIdx)+" case when json_type(json(cast(v.data as text))) in ('integer','real') then json(cast(v.data as text))+0 else json(cast(v.data as text)) end "+sql.substring(endIdx);
+            sql = adaptDomainSeriesSqlForSqlite(sql);
         }
         var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
+        bindDomainSeriesPlanParameters(query, plan, rangeNodeId, domainNodeId, fingerprintId, fpBytes, groupNodeId);
         query
-                .setParameter("rangeNodeId", rangeNodeId)
-                .setParameter("domainNodeId", domainNodeId)
                 .setParameter("domainValue", JqValues.serializeToBytes(domainValue))
-                .setParameter("fingerprintId", fingerprintId)
-                .setParameter("fingerprintValue", JqValues.serializeToBytes(fingerprintValue))
-                .setParameter("groupNodeId", groupNodeId)
                 .setParameter("before", before+1)
                 .setParameter("after", after);
-
-
 
         query.getResultStream().forEach(ary->{
             JqValue key = JqValues.parse(ary[0].toString());
@@ -455,6 +2309,16 @@ public class ValueService implements ValueServiceInterface {
     public List<ValueEntity> findMatchingFingerprint(NodeEntity rangeNode, NodeEntity groupBy, ValueEntity fingerprint, NodeEntity domainNode, ValueEntity domainValue, ValueEntity ancestorValue,int limit,int offset,boolean preceedingValues){
 
         assert rangeNode!=null && groupBy!=null && fingerprint!=null;
+        byte[] fpBytes = JqValues.serializeToBytes(fingerprint.data);
+        Set<Long> allowedAncNodeIds = computeAllowedAncestorNodeIds(groupBy.id, fingerprint.node.id);
+        Set<Long> allowedDescNodeIds = computeAllowedDescendantNodeIds(groupBy.id, rangeNode.id);
+        Long sortNodeId = domainValue != null ? domainValue.node.id : (domainNode != null ? domainNode.id : null);
+        Set<Long> allowedSortAncNodeIds = sortNodeId != null ? computeAllowedAncestorNodeIds(groupBy.id, sortNodeId) : null;
+
+        String ancFilter = allowedAncNodeIds != null ? " and v.node_id in (:allowedAncNodeIds)" : "";
+        String sortAncFilter = allowedSortAncNodeIds != null ? " and v.node_id in (:allowedSortAncNodeIds)" : "";
+        String descWhere = allowedDescNodeIds != null ? " where v.node_id in (:allowedDescNodeIds)" : "";
+
         String sql = "";
         if(ancestorValue!=null){
             sql +=
@@ -470,17 +2334,19 @@ public class ValueService implements ValueServiceInterface {
         // code path, so byte-level equality matches semantic equality
         sql = sql +
                     """
-                    ANCESTOR_PREFIX ancestor(vid) as (
-                        select v.id as vid
+                    ANCESTOR_PREFIX ancestor(vid, nid) as (
+                        select v.id as vid, v.node_id as nid
                             from value v where v.node_id = :nodeId and v.data = :fingerprint VALUE_ANCESTOR_CRITERIA
                         union
-                        select v.id as vid
+                        select v.id as vid, v.node_id as nid
                             from value v join value_edge ve on v.id = ve.parent_id join ancestor a on a.vid = ve.child_id
+                            where a.nid <> :groupById ANC_FILTER
                     ),
                     """;
         sql = sql
                 .replace("ANCESTOR_PREFIX",ancestorValue==null?"with recursive":"")
-                .replace("VALUE_ANCESTOR_CRITERIA",ancestorValue==null?"":" and exists ( select 1 from valueDescendants where vid = v.id)");
+                .replace("VALUE_ANCESTOR_CRITERIA",ancestorValue==null?"":" and exists ( select 1 from valueDescendants where vid = v.id)")
+                .replace("ANC_FILTER", ancFilter);
 
         if(domainValue!=null || domainNode!=null) { //we have a sortable domain value
             // Domain comparison and sorting need JSON-aware semantics.
@@ -500,12 +2366,13 @@ public class ValueService implements ValueServiceInterface {
                 case SQLITE     -> "json_extract(CAST(v.data AS TEXT), '$')";
             };
             sql += ("""
-                        sorter(vid,sortable) as (
-                            select v.id as vid,DATA_TO_SORTABLE as sortable
+                        sorter(vid,nid,sortable) as (
+                            select v.id as vid, v.node_id as nid, DATA_TO_SORTABLE as sortable
                                 from value v where v.node_id = :sortId DOMAIN_VALUE_COMP
                             union
-                            select v.id as vid, s.sortable as sortable
+                            select v.id as vid, v.node_id as nid, s.sortable as sortable
                                 from value v join value_edge ve on v.id = ve.parent_id join sorter s on s.vid = ve.child_id
+                                where s.nid <> :groupById SORT_ANC_FILTER
                         ),
                         descendant(vid,sortable) as (
                            select v.id as vid, s.sortable as sortable
@@ -513,28 +2380,31 @@ public class ValueService implements ValueServiceInterface {
                              where v.node_id = :groupById --limit descendants to values from the grouping node
                            union
                            select v.id as vid, d.sortable as sortable
-                                 from value v join value_edge ve on v.id = ve.child_id join descendant d on d.vid = ve.parent_id
+                                 from value v join value_edge ve on v.id = ve.child_id join descendant d on d.vid = ve.parent_id DESC_WHERE
                         )
                         select v.id from value v join descendant d on v.id=d.vid
                             where v.node_id=:sourceId order by sortable ORDER_DIRECTION, created_at ORDER_DIRECTION, v.id ORDER_DIRECTION
-                        """).replace("DATA_TO_SORTABLE", dataToSortable);
+                        """)
+                    .replace("DATA_TO_SORTABLE", dataToSortable)
+                    .replace("SORT_ANC_FILTER", sortAncFilter)
+                    .replace("DESC_WHERE", descWhere);
             sql = sql.replace("DOMAIN_VALUE_COMP",domainValue != null ? domainValueComp : "");
         }else{
             // sorting by created_at and id (which follows insertion order) to break ties and keep the window deterministic
             // created_at is only microsecond precision and every value of an upload is persisted in one transaction, so ties are common
             // No domain sorting — order by created_at. Both dialects share the same SQL.
-            sql+= """
+            sql+= ("""
                         descendant(vid) as (
                            select v.id as vid
                              from value v join ancestor a on v.id = a.vid
                              where v.node_id = :groupById --limit descendants to values from the grouping node
                            union
                            select v.id as vid
-                                 from value v join value_edge ve on v.id = ve.child_id join descendant d on d.vid = ve.parent_id
+                                 from value v join value_edge ve on v.id = ve.child_id join descendant d on d.vid = ve.parent_id DESC_WHERE
                         )
                         select v.id from value v join descendant d on v.id=d.vid
                             where v.node_id=:sourceId order by created_at ORDER_DIRECTION, v.id ORDER_DIRECTION
-                        """;
+                        """).replace("DESC_WHERE", descWhere);
         }
         sql = sql
                 .replace("GTLT", preceedingValues ? "<=" : ">=")
@@ -551,10 +2421,20 @@ public class ValueService implements ValueServiceInterface {
         @SuppressWarnings("unchecked")
         var query = (NativeQuery<Number>) em.createNativeQuery(sql);
         query
+                .setFlushMode(FlushModeType.COMMIT)
                 .setParameter("nodeId", fingerprint.node.id)
-                .setParameter("fingerprint", JqValues.serializeToBytes(fingerprint.data))
+                .setParameter("fingerprint", fpBytes)
                 .setParameter("sourceId", rangeNode.id)
                 .setParameter("groupById",groupBy.id);
+        if (allowedAncNodeIds != null) {
+            query.setParameter("allowedAncNodeIds", allowedAncNodeIds);
+        }
+        if (allowedSortAncNodeIds != null) {
+            query.setParameter("allowedSortAncNodeIds", allowedSortAncNodeIds);
+        }
+        if (allowedDescNodeIds != null) {
+            query.setParameter("allowedDescNodeIds", allowedDescNodeIds);
+        }
         if(ancestorValue!=null){
             query.setParameter("ancestorValueId",ancestorValue.id);
         }
@@ -606,7 +2486,8 @@ public class ValueService implements ValueServiceInterface {
                     from value v join value_edge ve on v.id = ve.parent_id join ancestor a on a.vid = ve.child_id
             )
             select v.id from value v join ancestor a on v.id = a.vid where v.node_id = :nodeId
-        """).setParameter("nodeId", node.id).setParameter("valueId",value.id).getResultList();
+        """).setFlushMode(FlushModeType.COMMIT)
+            .setParameter("nodeId", node.id).setParameter("valueId",value.id).getResultList();
         List<Long> longIds = ids.stream().map(Number::longValue).toList();
         return em.unwrap(Session.class).findMultiple(ValueEntity.class, longIds);
     }
@@ -735,7 +2616,7 @@ public class ValueService implements ValueServiceInterface {
                     SELECT v.id, ve.parent_id
                     FROM value v JOIN value_edge ve ON v.id = ve.child_id
                     WHERE v.node_id = :nodeId
-                    UNION ALL
+                    UNION
                     SELECT a.vid, ve.parent_id
                     FROM ancestors a JOIN value_edge ve ON a.root_id = ve.child_id
                 )
@@ -752,7 +2633,7 @@ public class ValueService implements ValueServiceInterface {
                     SELECT v.id, ve.parent_id
                     FROM value v JOIN value_edge ve ON v.id = ve.child_id
                     WHERE v.node_id = :nodeId
-                    UNION ALL
+                    UNION
                     SELECT a.vid, ve.parent_id
                     FROM ancestors a JOIN value_edge ve ON a.root_id = ve.child_id
                 )
@@ -944,7 +2825,7 @@ public class ValueService implements ValueServiceInterface {
     @Override
     @Transactional
     public List<JqValue> getGroupedValues(Long nodeId, Long valueId, List<Long> filterNodeIds, Map<Long,JqValue> fingerprints, Long sortByNodeId) {
-        String nodeFilter = filterNodeIds != null && !filterNodeIds.isEmpty() ? "node_id in (:nodeIds)" : "";
+        String nodeFilter = filterNodeIds != null && !filterNodeIds.isEmpty() ? "v.node_id in (:nodeIds)" : "";
         String parentValueCte = valueId != null ? switch(db.kind()) {
             case SQLITE ->
                 """
@@ -966,28 +2847,28 @@ public class ValueService implements ValueServiceInterface {
                 """;
             default -> "";
         } : "";
-        String parentValueFilter = valueId != null ? " and id in (select av.id from ancestor_value av)" : "";
+        String parentValueFilter = valueId != null ? " and ve.child_id in (select av.id from ancestor_value av)" : "";
 
-        // Sort CTE — tree.data is already converted to JSON text (SQLite) or jsonb
-        // (PostgreSQL) by the tree CTE, so we use it directly without further conversion
+        // Defer reading and converting v.data out of the recursive tree CTE so
+        // intermediate/unselected values are never parsed or deduplicated as JSONB.
         String sortCte = sortByNodeId != null ? switch (db.kind()) {
             case SQLITE ->
                     """
                     root_sort as (
                     select
-                        root_id,
-                        min(case when typeof(json_extract(data,'$')) in ('integer','real') then cast(data as real) end) as sort_num,
-                        min(data) as sort_txt
-                    from tree where node_id = :sortNodeId group by root_id),
+                        t.root_id,
+                        min(case when typeof(json_extract(CAST(v.data AS TEXT),'$')) in ('integer','real') then cast(CAST(v.data AS TEXT) as real) end) as sort_num,
+                        min(CAST(v.data AS TEXT)) as sort_txt
+                    from tree t join value v on v.id = t.id where v.node_id = :sortNodeId group by t.root_id),
                     """;
             case POSTGRESQL ->
                     """
                     root_sort as (
                     select
-                        root_id,
-                        min(case when jsonb_typeof(data) = 'number' then (data::text)::numeric end) as sort_num,
-                        min(data::text) as sort_txt 
-                    from tree where node_id = :sortNodeId group by root_id),
+                        t.root_id,
+                        min(case when jsonb_typeof(convert_from(v.data, 'UTF-8')::jsonb) = 'number' then ((convert_from(v.data, 'UTF-8')::jsonb)::text)::numeric end) as sort_num,
+                        min((convert_from(v.data, 'UTF-8')::jsonb)::text) as sort_txt 
+                    from tree t join value v on v.id = t.id where v.node_id = :sortNodeId group by t.root_id),
                     """;
         } : "";
         String sortJoin    = sortByNodeId != null ? "left join root_sort rs on b.root_id = rs.root_id" : "";
@@ -1002,10 +2883,10 @@ public class ValueService implements ValueServiceInterface {
                 if(!fingerPrintWhere.isEmpty()){
                     fingerPrintWhere+=" and ";
                 }
-                fingerPrintWhere+= " root_id in ( select ft.root_id from tree ft where ft.node_id = "+id+" and ft.data = "+
+                fingerPrintWhere+= " t.root_id in ( select ft.root_id from tree ft join value fv on fv.id = ft.id where fv.node_id = "+id+" and "+
                         switch(db.kind()){
-                            case SQLITE -> ":data_"+idx;
-                            case POSTGRESQL -> "cast( :data_"+idx+" as jsonb)";
+                            case SQLITE -> "CAST(fv.data AS TEXT) = :data_"+idx;
+                            case POSTGRESQL -> "convert_from(fv.data, 'UTF-8')::jsonb = cast( :data_"+idx+" as jsonb)";
                             default -> "";
                         }+") ";
             }
@@ -1015,36 +2896,36 @@ public class ValueService implements ValueServiceInterface {
         String queryStr = (switch (db.kind()) {
             case SQLITE ->
                 """
-                with recursive ANCESTOR_CTE tree(id,node_id,root_id,idx,data) as (
-                    select v.id,v.node_id,ve.parent_id as root_id,v.idx,CAST(v.data AS TEXT) as data
-                        from value_edge ve left join value v on ve.child_id = v.id
+                with recursive ANCESTOR_CTE tree(id,root_id) as (
+                    select ve.child_id,ve.parent_id as root_id
+                        from value_edge ve
                         where ve.parent_id in (select id from value where node_id = :nodeId) ANCESTOR_FILTER
                     union
-                    select v.id,v.node_id,t.root_id,v.idx,CAST(v.data AS TEXT) as data
-                        from value v join value_edge ve on v.id = ve.child_id join tree t on ve.parent_id = t.id
+                    select ve.child_id,t.root_id
+                        from value_edge ve join tree t on ve.parent_id = t.id
                 ),
                 SORT_CTE
                 bynode as (
-                    select node_id,root_id,json_group_array(json(data)) as data
-                        from tree NODE_FILTER group by node_id,root_id order by idx
+                    select v.node_id,t.root_id,json_group_array(json(CAST(v.data AS TEXT))) as data
+                        from tree t join value v on v.id = t.id NODE_FILTER group by v.node_id,t.root_id order by v.idx
                 )
                 select json_group_object(n.name,json((case when json_array_length(b.data) > 1 then b.data else b.data->0 end))) as data
                     from bynode b join node n on b.node_id = n.id SORT_JOIN group by b.root_id SORT_GROUPBY SORT_ORDER;
                 """;
             case POSTGRESQL ->
                 """
-                with recursive ANCESTOR_CTE tree(id,node_id,root_id,idx,data) as (
-                    select v.id,v.node_id,ve.parent_id as root_id,v.idx,convert_from(v.data, 'UTF-8')::jsonb as data
-                        from value_edge ve left join value v on ve.child_id = v.id
+                with recursive ANCESTOR_CTE tree(id,root_id) as (
+                    select ve.child_id,ve.parent_id as root_id
+                        from value_edge ve
                         where ve.parent_id in (select id from value where node_id = :nodeId) ANCESTOR_FILTER
                     union
-                    select v.id,v.node_id,t.root_id,v.idx,convert_from(v.data, 'UTF-8')::jsonb as data
-                        from value v join value_edge ve on v.id = ve.child_id join tree t on ve.parent_id = t.id
+                    select ve.child_id,t.root_id
+                        from value_edge ve join tree t on ve.parent_id = t.id
                 ),
                 SORT_CTE
                 bynode as (
-                    select node_id,root_id,jsonb_agg(to_jsonb(data)) as data
-                        from tree NODE_FILTER group by node_id,root_id,idx order by idx
+                    select v.node_id,t.root_id,jsonb_agg(convert_from(v.data, 'UTF-8')::jsonb) as data
+                        from tree t join value v on v.id = t.id NODE_FILTER group by v.node_id,t.root_id,v.idx order by v.idx
                 )
                 select jsonb_object_agg(n.name,to_jsonb((case when jsonb_array_length(b.data) > 1 then b.data else b.data->0 end))) as data
                     from bynode b join node n on b.node_id = n.id SORT_JOIN group by b.root_id SORT_GROUPBY SORT_ORDER;
@@ -1083,13 +2964,123 @@ public class ValueService implements ValueServiceInterface {
                 """
                 WITH RECURSIVE sourceRecursive (v_id) AS (
                      SELECT ve.child_id from value_edge ve where ve.parent_id in (select v.id from value v where v.node_id = :nodeId)
-                     UNION ALL
+                     UNION
                      SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
                 )
-                SELECT distinct * FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id
+                SELECT v.* FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id
                 """, ValueEntity.class
-        ).setParameter("nodeId",nodeId).getResultStream().map(entity -> apiMapper.toValue(entity, cycleContext)).toList();
+        ).setFlushMode(FlushModeType.COMMIT)
+         .setParameter("nodeId",nodeId).getResultStream().map(entity -> apiMapper.toValue(entity, cycleContext)).toList();
     }
+
+    /**
+     * Walks backward through targetNodes' NodeEntity.sources toward rootNodeId
+     * (using 2LC-cached NodeEntity and NodeEntity.sources) to find the subset of
+     * node IDs that can appear on paths strictly below rootNodeId to targetNodes.
+     * Returns null if any target node cannot trace back to rootNodeId (e.g.,
+     * synthetic graphs without matching node_edge definitions), signaling the
+     * caller to fall back to an unpruned UNION CTE.
+     */
+    private Set<Long> computeAllowedNodeIds(ValueEntity root, Collection<Long> targetNodeIds) {
+        if (root == null || targetNodeIds == null || targetNodeIds.isEmpty()) {
+            return null;
+        }
+        Long rootNodeId = root.node != null ? root.node.getId() : null;
+        if (rootNodeId == null && root.id != null) {
+            ValueEntity managedRoot = em.find(ValueEntity.class, root.id);
+            if (managedRoot != null && managedRoot.node != null) {
+                rootNodeId = managedRoot.node.getId();
+            }
+        }
+        return computeAllowedNodeIds(rootNodeId, targetNodeIds);
+    }
+
+    /**
+     * Computes allowed node IDs for downward traversal from groupNodeId to any
+     * target node != groupNodeId. Returns null if all targets equal groupNodeId
+     * or if any target cannot trace back to groupNodeId in the node DAG.
+     */
+    private Set<Long> computeAllowedDescendantNodeIds(long groupNodeId, long... targetIds) {
+        List<Long> nonGroupTargets = new ArrayList<>(targetIds.length);
+        for (long targetId : targetIds) {
+            if (targetId != groupNodeId) {
+                nonGroupTargets.add(targetId);
+            }
+        }
+        if (nonGroupTargets.isEmpty()) {
+            return null;
+        }
+        return computeAllowedNodeIds(groupNodeId, nonGroupTargets);
+    }
+
+    /**
+     * Computes allowed node IDs for upward traversal from startNodeId to groupNodeId
+     * (inclusive of groupNodeId). Returns null if startNodeId == groupNodeId or
+     * if startNodeId cannot trace back to groupNodeId in the node DAG.
+     */
+    private Set<Long> computeAllowedAncestorNodeIds(long groupNodeId, long startNodeId) {
+        if (startNodeId == groupNodeId) {
+            return null;
+        }
+        Set<Long> below = computeAllowedNodeIds(groupNodeId, List.of(startNodeId));
+        if (below == null) {
+            return null;
+        }
+        Set<Long> result = new HashSet<>(below.size() + 1);
+        result.addAll(below);
+        result.add(groupNodeId);
+        return result;
+    }
+
+    private Set<Long> computeAllowedNodeIds(Long rootNodeId, Collection<Long> targetNodeIds) {
+        if (rootNodeId == null || targetNodeIds == null || targetNodeIds.isEmpty()) {
+            return null;
+        }
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope != null && scope.uploadCtx() != null) {
+            UploadNodeGraph graph = scope.uploadCtx().nodeGraph;
+            if (graph != null && graph.containsNode(rootNodeId) && graph.containsAllNodes(targetNodeIds)) {
+                return graph.computeAllowedNodeIds(rootNodeId, targetNodeIds);
+            }
+        }
+        Set<Long> allowed = new HashSet<>();
+        for (Long targetId : targetNodeIds) {
+            if (targetId == null || targetId.equals(rootNodeId)) {
+                return null;
+            }
+            NodeEntity target = em.find(NodeEntity.class, targetId);
+            if (target == null || target.sources == null || target.sources.isEmpty()) {
+                return null;
+            }
+            boolean reachedRoot = false;
+            Set<Long> visited = new HashSet<>();
+            Deque<NodeEntity> stack = new ArrayDeque<>();
+            stack.push(target);
+            while (!stack.isEmpty()) {
+                NodeEntity cur = stack.pop();
+                if (cur == null || cur.getId() == null) continue;
+                Long curId = cur.getId();
+                if (curId.equals(rootNodeId)) {
+                    reachedRoot = true;
+                    continue;
+                }
+                if (visited.add(curId)) {
+                    allowed.add(curId);
+                    NodeEntity managed = Hibernate.isInitialized(cur) ? cur : em.find(NodeEntity.class, curId);
+                    if (managed != null && managed.sources != null) {
+                        for (NodeEntity src : managed.sources) {
+                            stack.push(src);
+                        }
+                    }
+                }
+            }
+            if (!reachedRoot) {
+                return null;
+            }
+        }
+        return allowed;
+    }
+
     /**
      * returns the values that depend on the root value somewhere up the hierarchy and come from the specified node
      * @param root
@@ -1099,19 +3090,111 @@ public class ValueService implements ValueServiceInterface {
     @Transactional
     @SuppressWarnings("unchecked")
     public List<ValueEntity> getDescendantValues(ValueEntity root, NodeEntity node){
+        if (root != null && root.id != null && node != null && node.id != null) {
+            UploadContext rootCtx = getActiveInFlightUpload(root.id);
+            if (rootCtx != null) {
+                if (node.id.equals(rootCtx.rootNodeId)) {
+                    return List.of();
+                }
+                List<InFlightValue> found = rootCtx.getValuesForNode(node.id);
+                if (found.isEmpty()) {
+                    return List.of();
+                }
+                List<ValueEntity> result = new ArrayList<>(found.size());
+                for (InFlightValue iv : found) {
+                    result.add(createDetachedValueEntity(iv, node));
+                }
+                return result;
+            }
+            UploadContext parentCtx = uploadByValueId.get(root.id);
+            if (parentCtx != null && !parentCtx.invalidated) {
+                if (!parentCtx.hasValuesForNode(node.id)) {
+                    return List.of();
+                }
+                List<Long> rootChildren = parentCtx.childrenByParentId.get(root.id);
+                if (rootChildren == null || rootChildren.isEmpty()) {
+                    return List.of();
+                }
+                long targetNodeId = node.id;
+                ArrayDeque<Long> queue = new ArrayDeque<>(rootChildren.size());
+                Set<Long> visited = new HashSet<>();
+                for (Long cid : rootChildren) {
+                    if (visited.add(cid)) {
+                        queue.add(cid);
+                    }
+                }
+                List<InFlightValue> matched = new ArrayList<>();
+                while (!queue.isEmpty()) {
+                    long vid = queue.poll();
+                    InFlightValue iv = parentCtx.byValueId.get(vid);
+                    if (iv != null && iv.nodeId == targetNodeId) {
+                        matched.add(iv);
+                    }
+                    List<Long> children = parentCtx.childrenByParentId.get(vid);
+                    if (children != null) {
+                        for (Long cid : children) {
+                            if (visited.add(cid)) {
+                                queue.add(cid);
+                            }
+                        }
+                    }
+                }
+                if (matched.size() > 1) {
+                    matched.sort(Comparator.comparingInt((InFlightValue a) -> a.idx).thenComparingLong(a -> a.id));
+                }
+                List<ValueEntity> result = new ArrayList<>(matched.size());
+                for (InFlightValue iv : matched) {
+                    result.add(createDetachedValueEntity(iv, node));
+                }
+                return result;
+            }
+        }
+        return hydrateFallbackEntities(getDescendantValuesFromDb(root, node));
+    }
+
+    @SuppressWarnings("unchecked")
+    private List<ValueEntity> getDescendantValuesFromDb(ValueEntity root, NodeEntity node) {
         // Query only IDs (skip JSONB data), then batch-load via findMultiple() to hit 2LC.
         // findMultiple() issues a single batched query for any cache misses.
-        List<Number> ids = em.createNativeQuery(
-                """
-                WITH RECURSIVE sourceRecursive (v_id) AS (
-                    SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
-                    UNION ALL
-                    SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr
-                    ON ve.parent_id = sr.v_id
-                )
-                SELECT distinct v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId
-                """
-        ).setParameter("rootId", root.id).setParameter("nodeId",node.id).getResultList();
+        Set<Long> allowedNodeIds = computeAllowedNodeIds(root, List.of(node.id));
+        List<Number> ids;
+        if (allowedNodeIds != null) {
+            // Pruned UNION CTE: only expands nodes on ancestor paths to target node
+            ids = em.createNativeQuery(
+                    """
+                    WITH RECURSIVE sourceRecursive (v_id) AS (
+                        SELECT ve.child_id FROM value_edge ve
+                        JOIN value v ON v.id = ve.child_id
+                        WHERE ve.parent_id = :rootId AND v.node_id IN (:allowedNodeIds)
+                        UNION
+                        SELECT ve.child_id FROM value_edge ve
+                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                        JOIN value v ON v.id = ve.child_id
+                        WHERE v.node_id IN (:allowedNodeIds)
+                    )
+                    SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId
+                    """
+            ).setFlushMode(FlushModeType.COMMIT)
+             .setParameter("rootId", root.id)
+             .setParameter("nodeId", node.id)
+             .setParameter("allowedNodeIds", allowedNodeIds)
+             .getResultList();
+        } else {
+            ids = em.createNativeQuery(
+                    """
+                    WITH RECURSIVE sourceRecursive (v_id) AS (
+                        SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
+                        UNION
+                        SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr
+                        ON ve.parent_id = sr.v_id
+                    )
+                    SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId
+                    """
+            ).setFlushMode(FlushModeType.COMMIT)
+             .setParameter("rootId", root.id)
+             .setParameter("nodeId", node.id)
+             .getResultList();
+        }
         List<Long> longIds = ids.stream().map(Number::longValue).toList();
         return em.unwrap(Session.class).findMultiple(ValueEntity.class, longIds);
     }
@@ -1132,18 +3215,19 @@ public class ValueService implements ValueServiceInterface {
                 """
                     WITH RECURSIVE sourceRecursive (v_id) AS (
                     SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
-                    UNION ALL
+                    UNION
                     SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr
                     ON ve.parent_id = sr.v_id
                 )
-                SELECT distinct v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id in :nodeId
+                SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id in :nodeId
                 """,Long.class
-        ).setParameter("rootId", rootValueId).setParameter("nodeId",nodeId)
+        ).setFlushMode(FlushModeType.COMMIT)
+         .setParameter("rootId", rootValueId).setParameter("nodeId",nodeId)
                 .getResultStream().toList();
         CycleAvoidingContext ctx = new CycleAvoidingContext();
         return em.unwrap(Session.class)
                 .findMultiple(ValueEntity.class, ids)
-                .stream().map(e -> apiMapper.toValue(e, ctx))
+                .stream().map(e -> toValueWithEphemeral(e, ctx))
                 .toList();
     }
     /**
@@ -1178,7 +3262,7 @@ public class ValueService implements ValueServiceInterface {
         if (root == null) return List.of();
         CycleAvoidingContext ctx = new CycleAvoidingContext();
         return getDescendantValues(root).stream()
-                .map(e -> apiMapper.toValue(e, ctx))
+                .map(e -> toValueWithEphemeral(e, ctx))
                 .toList();
     }
 
@@ -1187,14 +3271,15 @@ public class ValueService implements ValueServiceInterface {
         List<Number> ids = em.createNativeQuery("""
                 WITH RECURSIVE descendants(vid) AS (
                     SELECT ve.child_id FROM value_edge ve WHERE ve.parent_id = :rootId
-                    UNION ALL
+                    UNION
                     SELECT ve.child_id FROM value_edge ve JOIN descendants d ON ve.parent_id = d.vid
                 )
-                SELECT distinct v.id
+                SELECT v.id
                 FROM value v
                 JOIN node n ON v.node_id = n.id
                 JOIN descendants d ON v.id = d.vid
                 WHERE n.type IN """ + NodeService.DETECTION_NODES)
+                .setFlushMode(FlushModeType.COMMIT)
                 .setParameter("rootId", rootValueId)
                 .getResultList();
         List<Long> longIds = ids.stream().map(Number::longValue).toList();
@@ -1206,7 +3291,25 @@ public class ValueService implements ValueServiceInterface {
     //get the values from node that descend from root with the associated value source path (nodeId and index for each source value)
     @Transactional
     public Map<String, ValueEntity> getDescendantValueByPath(ValueEntity root, NodeEntity node){
-        List<ValueEntity> found = getDescendantValues(root,node);
+        if (root != null && root.id != null && node != null && node.id != null) {
+            UploadContext inFlight = getActiveInFlightUpload(root.id);
+            if (inFlight != null) {
+                List<InFlightValue> existing = inFlight.getValuesForNode(node.id);
+                if (existing.isEmpty() || node.id.equals(inFlight.rootNodeId)) {
+                    return Collections.emptyMap();
+                }
+                List<Long> existingIds = new ArrayList<>(existing.size());
+                for (InFlightValue iv : existing) {
+                    existingIds.add(iv.id);
+                }
+                List<ValueEntity> managed = em.createQuery(
+                        "SELECT DISTINCT v FROM value v LEFT JOIN FETCH v.sources WHERE v.id IN :ids",
+                        ValueEntity.class
+                ).setParameter("ids", existingIds).getResultList();
+                return managed.stream().collect(Collectors.toMap(ValueEntity::getPath, v -> v));
+            }
+        }
+        List<ValueEntity> found = getDescendantValuesFromDb(root,node);
         if (!found.isEmpty()) {
             // Re-fetch with sources eagerly loaded in a single query instead of N+1 lazy inits
             found = em.createQuery(
@@ -1230,6 +3333,28 @@ public class ValueService implements ValueServiceInterface {
         if (nodes == null || nodes.isEmpty()) {
             return Collections.emptyMap();
         }
+        if (root != null && root.id != null) {
+            UploadContext inFlight = getActiveInFlightUpload(root.id);
+            if (inFlight != null) {
+                Map<Long, List<ValueEntity>> result = new HashMap<>(nodes.size() * 2);
+                for (int i = 0, size = nodes.size(); i < size; i++) {
+                    NodeEntity node = nodes.get(i);
+                    Long nodeId = node.getId();
+                    if (nodeId == null || nodeId.equals(inFlight.rootNodeId)) {
+                        continue;
+                    }
+                    List<InFlightValue> found = inFlight.getValuesForNode(nodeId);
+                    if (!found.isEmpty()) {
+                        List<ValueEntity> entities = new ArrayList<>(found.size());
+                        for (InFlightValue iv : found) {
+                            entities.add(createDetachedValueEntity(iv, node));
+                        }
+                        result.put(nodeId, entities);
+                    }
+                }
+                return result;
+            }
+        }
         List<Long> nodeIds = new ArrayList<>(nodes.size());
         for (int i = 0, size = nodes.size(); i < size; i++) {
             nodeIds.add(nodes.get(i).getId());
@@ -1237,18 +3362,43 @@ public class ValueService implements ValueServiceInterface {
         // Query only IDs + node_id (skip JSONB data column transfer).
         // Batch-load entities via findMultiple() which hits the 2LC and issues
         // a single batched query for any cache misses.
-        List<Object[]> rows = em.createNativeQuery("""
-                WITH RECURSIVE sourceRecursive (v_id) AS (
-                    SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
-                    UNION ALL
-                    SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
-                )
-                SELECT distinct v.id, v.node_id, v.idx FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id IN (:nodeIds)
-                ORDER BY v.idx asc
-                """)
-                                  .setParameter("rootId", root.id)
-                                  .setParameter("nodeIds", nodeIds)
-                                  .getResultList();
+        Set<Long> allowedNodeIds = computeAllowedNodeIds(root, nodeIds);
+        List<Object[]> rows;
+        if (allowedNodeIds != null) {
+            rows = em.createNativeQuery("""
+                    WITH RECURSIVE sourceRecursive (v_id) AS (
+                        SELECT ve.child_id FROM value_edge ve
+                        JOIN value v ON v.id = ve.child_id
+                        WHERE ve.parent_id = :rootId AND v.node_id IN (:allowedNodeIds)
+                        UNION
+                        SELECT ve.child_id FROM value_edge ve
+                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                        JOIN value v ON v.id = ve.child_id
+                        WHERE v.node_id IN (:allowedNodeIds)
+                    )
+                    SELECT v.id, v.node_id, v.idx FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id IN (:nodeIds)
+                    ORDER BY v.idx asc
+                    """)
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("rootId", root.id)
+                    .setParameter("nodeIds", nodeIds)
+                    .setParameter("allowedNodeIds", allowedNodeIds)
+                    .getResultList();
+        } else {
+            rows = em.createNativeQuery("""
+                    WITH RECURSIVE sourceRecursive (v_id) AS (
+                        SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
+                        UNION
+                        SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                    )
+                    SELECT v.id, v.node_id, v.idx FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id IN (:nodeIds)
+                    ORDER BY v.idx asc
+                    """)
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("rootId", root.id)
+                    .setParameter("nodeIds", nodeIds)
+                    .getResultList();
+        }
         // Collect all value IDs and their node mappings
         List<Long> valueIds = new ArrayList<>(rows.size());
         Map<Long, Long> valueToNode = new LinkedHashMap<>();
@@ -1259,7 +3409,7 @@ public class ValueService implements ValueServiceInterface {
             valueToNode.put(valueId, nodeId);
         }
         // Batch-load all entities in one call
-        List<ValueEntity> loaded = em.unwrap(Session.class).findMultiple(ValueEntity.class, valueIds);
+        List<ValueEntity> loaded = hydrateFallbackEntities(em.unwrap(Session.class).findMultiple(ValueEntity.class, valueIds));
         Map<Long, List<ValueEntity>> result = new HashMap<>();
         for (ValueEntity v : loaded) {
             if (v != null) {
@@ -1285,7 +3435,7 @@ public class ValueService implements ValueServiceInterface {
     public List<Value> getNodeValues(Long nodeId){
         CycleAvoidingContext cycleContext = new CycleAvoidingContext();
         List<ValueEntity> entities = ValueEntity.find("node.id", nodeId).list();
-        return entities.stream().map(entity -> apiMapper.toValue(entity, cycleContext)).toList();
+        return entities.stream().map(entity -> toValueWithEphemeral(entity, cycleContext)).toList();
     }
 
     @Override
@@ -1302,7 +3452,7 @@ public class ValueService implements ValueServiceInterface {
         List<ValueEntity> entities = ValueEntity.find("node.id = ?1 ORDER BY id DESC", nodeId)
                 .page(0, limit)
                 .list();
-        return entities.reversed().stream().map(entity -> apiMapper.toValue(entity, cycleContext)).toList();
+        return entities.reversed().stream().map(entity -> toValueWithEphemeral(entity, cycleContext)).toList();
     }
 
     @Override
@@ -1328,7 +3478,7 @@ public class ValueService implements ValueServiceInterface {
 
     @Transactional
     public int deleteDescendantValues(ValueEntity root, NodeEntity node){
-        List<ValueEntity> descendants = getDescendantValues(root,node);
+        List<ValueEntity> descendants = getDescendantValuesFromDb(root,node);
         Set<Long> deletionSet = new HashSet<>();
         deletionSet.add(root.id);
         descendants.forEach(d -> deletionSet.add(d.id));
@@ -1340,6 +3490,9 @@ public class ValueService implements ValueServiceInterface {
                 deleted++;
             }
         }
+        if (deleted > 0) {
+            invalidateSeriesNodeOnCommit(node.id);
+        }
         return deleted;
     }
 
@@ -1350,8 +3503,17 @@ public class ValueService implements ValueServiceInterface {
         }
         List<ValueEntity> descendants = getDescendantValues(root);
         Set<Long> purgeSet = new HashSet<>();
+        Set<Long> affectedNodeIds = new HashSet<>();
         purgeSet.add(root.id);
-        descendants.forEach(d -> purgeSet.add(d.id));
+        if (root.node != null && root.node.getId() != null) {
+            affectedNodeIds.add(root.node.getId());
+        }
+        descendants.forEach(d -> {
+            purgeSet.add(d.id);
+            if (d.node != null && d.node.getId() != null) {
+                affectedNodeIds.add(d.node.getId());
+            }
+        });
         descendants = KahnDagSort.sort(descendants,v->v.getSources()).reversed();
         int deleted = 0;
         for(ValueEntity d : descendants){
@@ -1361,6 +3523,7 @@ public class ValueService implements ValueServiceInterface {
             }
         }
         deleteValueAndEdges(root.id);
+        invalidateSeriesNodesOnCommit(affectedNodeIds);
         return 1 + deleted;
     }
 
@@ -1399,6 +3562,13 @@ public class ValueService implements ValueServiceInterface {
 
     }
 
+    private static final String VALUE_SOURCES_COLLECTION_ROLE = ValueEntity.class.getName() + ".sources";
+
+    private void evictValueFromCache(org.hibernate.Cache hibernateCache, long valueId) {
+        hibernateCache.evictEntityData(ValueEntity.class, valueId);
+        hibernateCache.evictCollectionData(VALUE_SOURCES_COLLECTION_ROLE, valueId);
+    }
+
     /**
      * Nulls out value.data for ephemeral nodes scoped to descendants of the
      * given root value. Called after upload processing completes to reclaim storage.
@@ -1422,14 +3592,16 @@ public class ValueService implements ValueServiceInterface {
      * @return the number of values whose data was nulled
      */
     @Transactional
+    @SuppressWarnings("unchecked")
     public int nullifyEphemeralData(long rootValueId) {
-        return em.createNativeQuery("""
+        String filterClause = """
             WITH RECURSIVE descendants (v_id) AS (
                 SELECT ve.child_id FROM value_edge ve WHERE ve.parent_id = :rootId
-                UNION ALL
+                UNION
                 SELECT ve.child_id FROM value_edge ve JOIN descendants d ON ve.parent_id = d.v_id
             )
-            UPDATE value SET data = NULL
+            """;
+        String whereClause = """
             WHERE id IN (SELECT v_id FROM descendants)
               AND node_id IN (
                 SELECT id FROM node WHERE
@@ -1441,22 +3613,102 @@ public class ValueService implements ValueServiceInterface {
                         AND child.type NOT IN ANALYSIS_NODES
                     )))
                   AND type NOT IN ROOT_OR_ANALYSIS_NODES
-                  -- Protect nodes that are sources of analysis nodes.
-                  -- Range, domain, and fingerprint source nodes need their
-                  -- data for historical change detection queries.
+                  -- Protect nodes that are range, domain, or fingerprint sources of analysis nodes.
+                  -- Detection groupBy sources (edge idx = 1, e.g. dataset) only contribute
+                  -- value_edge ancestry and never have their data read by historical change
+                  -- detection queries, so they can be ephemeral like other intermediate nodes.
                   AND NOT EXISTS (
                     SELECT 1 FROM node_edge ne2
                     JOIN node det ON det.id = ne2.child_id
                     WHERE ne2.parent_id = node.id
-                      AND det.type IN ANALYSIS_NODES
+                      AND (det.type = 'fp' OR (det.type IN DETECTION_NODES AND (ne2.idx IS NULL OR ne2.idx <> 1)))
                   )
               )
               AND data IS NOT NULL
-            """.replaceAll("ROOT_OR_ANALYSIS_NODES",NodeService.ROOT_OR_ANALYSIS_NODES)
-                .replaceAll("ANALYSIS_NODES",NodeService.ANALYSIS_NODES)
+            """.replaceAll("ROOT_OR_ANALYSIS_NODES", NodeService.ROOT_OR_ANALYSIS_NODES)
+               .replaceAll("ANALYSIS_NODES", NodeService.ANALYSIS_NODES)
+               .replaceAll("DETECTION_NODES", NodeService.DETECTION_NODES);
+
+        // Both PostgreSQL and SQLite (3.35+) support WITH ... UPDATE ... RETURNING id.
+        // Using getResultList() instead of executeUpdate() avoids Hibernate's automatic
+        // bulk-DML invalidation of the entire ValueEntity 2LC region.
+        List<Number> ids = em.createNativeQuery(filterClause + "UPDATE value SET data = NULL " + whereClause + " RETURNING id")
+                .setParameter("rootId", rootValueId)
+                .getResultList();
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        // Evict only the nullified ValueEntity IDs from 2LC so concurrent in-flight
+        // uploads keep their cached entities (and lazy BYTEA data) intact.
+        org.hibernate.Cache hibernateCache = em.getEntityManagerFactory()
+                .unwrap(SessionFactory.class)
+                .getCache();
+        for (Number id : ids) {
+            evictValueFromCache(hibernateCache, id.longValue());
+        }
+        return ids.size();
+    }
+
+    /**
+     * Evicts a completed upload's root value and non-analysis descendant values
+     * from the Hibernate second-level cache (both entity and {@code sources}
+     * collection caches), without modifying database rows.
+     *
+     * <p>Analysis nodes ({@code fp}, {@code rd}, {@code ft}, {@code ed}, {@code sd})
+     * and their range, domain, and fingerprint source nodes remain cached so
+     * subsequent change-detection lookups stay warm. Detection {@code groupBy}
+     * sources (edge {@code idx = 1}, typically the multi-MB {@code dataset} node)
+     * and non-analysis leaf payloads are evicted so completed uploads do not pin
+     * large {@code JqValue} trees in Old Gen.</p>
+     *
+     * @return the number of value IDs evicted (including {@code rootValueId})
+     */
+    @Transactional
+    @SuppressWarnings("unchecked")
+    public int evictCompletedUploadCache(long rootValueId) {
+        org.hibernate.Cache hibernateCache = em.getEntityManagerFactory()
+                .unwrap(SessionFactory.class)
+                .getCache();
+        UploadContext inFlight = getActiveInFlightUpload(rootValueId);
+        if (inFlight != null) {
+            evictValueFromCache(hibernateCache, rootValueId);
+            int evicted = 1;
+            for (InFlightValue iv : inFlight.byValueId.values()) {
+                if (iv.id != rootValueId && inFlight.isEvictableNode(iv.nodeId)) {
+                    evictValueFromCache(hibernateCache, iv.id);
+                    evicted++;
+                }
+            }
+            return evicted;
+        }
+        List<Number> ids = em.createNativeQuery("""
+            WITH RECURSIVE descendants (v_id) AS (
+                SELECT ve.child_id FROM value_edge ve WHERE ve.parent_id = :rootId
+                UNION
+                SELECT ve.child_id FROM value_edge ve JOIN descendants d ON ve.parent_id = d.v_id
             )
-            .setParameter("rootId", rootValueId)
-            .executeUpdate();
+            SELECT v.id
+            FROM value v
+            JOIN descendants d ON v.id = d.v_id
+            JOIN node n ON n.id = v.node_id
+            WHERE n.type NOT IN ANALYSIS_NODES
+              AND NOT EXISTS (
+                SELECT 1 FROM node_edge ne
+                JOIN node det ON det.id = ne.child_id
+                WHERE ne.parent_id = n.id
+                  AND (det.type = 'fp' OR (det.type IN DETECTION_NODES AND (ne.idx IS NULL OR ne.idx <> 1)))
+              )
+            """.replaceAll("ANALYSIS_NODES", NodeService.ANALYSIS_NODES)
+               .replaceAll("DETECTION_NODES", NodeService.DETECTION_NODES))
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("rootId", rootValueId)
+                .getResultList();
+
+        evictValueFromCache(hibernateCache, rootValueId);
+        for (Number id : ids) {
+            evictValueFromCache(hibernateCache, id.longValue());
+        }
+        return 1 + ids.size();
     }
 
     /**
@@ -1471,7 +3723,7 @@ public class ValueService implements ValueServiceInterface {
      */
     @Transactional
     public int markAutoEphemeral(long groupId) {
-        return em.createNativeQuery("""
+        int updated = em.createNativeQuery("""
             UPDATE node SET ephemeral = 'DISCARD'
             WHERE group_id = :groupId
               AND ephemeral = 'AUTO'
@@ -1486,6 +3738,10 @@ public class ValueService implements ValueServiceInterface {
                         .replaceAll("ANALYSIS_NODES",NodeService.ANALYSIS_NODES))
             .setParameter("groupId", groupId)
             .executeUpdate();
+        if (updated > 0) {
+            invalidateInFlightNodeGraphs();
+        }
+        return updated;
     }
 
     /**
@@ -1495,13 +3751,26 @@ public class ValueService implements ValueServiceInterface {
      * @return the number of values whose data was nulled
      */
     @Transactional
+    @SuppressWarnings("unchecked")
     public int nullifyNodeData(long nodeId) {
-        return em.createNativeQuery("""
-            UPDATE value SET data = NULL
-            WHERE node_id = :nodeId AND data IS NOT NULL
-            """)
-            .setParameter("nodeId", nodeId)
-            .executeUpdate();
+        List<Number> ids = em.createNativeQuery("""
+                UPDATE value SET data = NULL
+                WHERE node_id = :nodeId AND data IS NOT NULL
+                RETURNING id
+                """)
+                .setParameter("nodeId", nodeId)
+                .getResultList();
+        if (ids.isEmpty()) {
+            return 0;
+        }
+        org.hibernate.Cache hibernateCache = em.getEntityManagerFactory()
+                .unwrap(SessionFactory.class)
+                .getCache();
+        for (Number id : ids) {
+            evictValueFromCache(hibernateCache, id.longValue());
+        }
+        invalidateSeriesNodeOnCommit(nodeId);
+        return ids.size();
     }
 
 }

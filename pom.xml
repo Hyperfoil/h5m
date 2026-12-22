@@ -61,7 +61,7 @@
         <lib.antlr>4.13.2</lib.antlr>
         <lib.jdbi>3.41.3</lib.jdbi>
         <lib.jhunter>0.1.0</lib.jhunter>
-        <lib.jjq>0.1.11</lib.jjq>
+        <lib.jjq>0.3.1</lib.jjq>
         <lib.jmh>1.37</lib.jmh>
         <lib.mapstruct>1.6.3</lib.mapstruct>
         <lib.math3>3.6.1</lib.math3>
@@ -75,12 +75,11 @@
         <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 
         <!-- quarkiverse -->
-        <quarkiverse.goblin>1.0.2</quarkiverse.goblin>
-        <quarkiverse.http-problem>3.38.2</quarkiverse.http-problem>
-        <quarkiverse.jdbc-sqlite>3.0.11</quarkiverse.jdbc-sqlite>
-        <quarkiverse.mapstruct>1.1.0</quarkiverse.mapstruct>
-        <quarkiverse.oidc-proxy>0.7.0</quarkiverse.oidc-proxy>
-        <quarkiverse.quinoa>2.8.1</quarkiverse.quinoa>
+        <quarkiverse.http-problem>4.0.0</quarkiverse.http-problem>
+        <quarkiverse.jdbc-sqlite>4.0.0</quarkiverse.jdbc-sqlite>
+        <quarkiverse.mapstruct>4.0.0</quarkiverse.mapstruct>
+        <quarkiverse.oidc-proxy>1.0.0</quarkiverse.oidc-proxy>
+        <quarkiverse.quinoa>4.0.1</quarkiverse.quinoa>
         <quarkiverse.roq>2.1.8</quarkiverse.roq>
 
         <!-- quarkus -->
@@ -89,7 +88,7 @@
         <quarkus.native.container-build>true</quarkus.native.container-build>
         <quarkus.platform.artifact-id>quarkus-bom</quarkus.platform.artifact-id>
         <quarkus.platform.group-id>io.quarkus.platform</quarkus.platform.group-id>
-        <quarkus.platform.version>3.40.1.2</quarkus.platform.version>
+        <quarkus.platform.version>4.0.2</quarkus.platform.version>
 
         <skipITs>true</skipITs>
 
@@ -136,6 +135,11 @@
         </dependency>
         <dependency>
             <groupId>io.hyperfoil.tools</groupId>
+            <artifactId>jjq-quarkus</artifactId>
+            <version>${lib.jjq}</version>
+        </dependency>
+        <dependency>
+            <groupId>io.hyperfoil.tools</groupId>
             <artifactId>yaup-core</artifactId>
             <version>${lib.yaup}</version>
         </dependency>
@@ -158,11 +162,6 @@
             <groupId>io.quarkiverse.quinoa</groupId>
             <artifactId>quarkus-quinoa</artifactId>
             <version>${quarkiverse.quinoa}</version>
-        </dependency>
-        <dependency>
-            <groupId>io.quarkiverse.roq</groupId>
-            <artifactId>quarkus-roq-frontmatter</artifactId>
-            <version>${quarkiverse.roq}</version>
         </dependency>
         <dependency>
             <groupId>io.quarkus</groupId>
@@ -273,12 +272,6 @@
             <groupId>org.mapstruct</groupId>
             <artifactId>mapstruct</artifactId>
             <version>${lib.mapstruct}</version>
-        </dependency>
-        <dependency>
-            <groupId>io.quarkiverse.goblin</groupId>
-            <artifactId>quarkus-goblin</artifactId>
-            <version>${quarkiverse.goblin}</version>
-            <scope>provided</scope>
         </dependency>
         <dependency>
             <groupId>org.graalvm.sdk</groupId>
@@ -416,6 +409,11 @@
                             <groupId>org.mapstruct</groupId>
                             <artifactId>mapstruct-processor</artifactId>
                             <version>${lib.mapstruct}</version>
+                        </path>
+                        <path>
+                            <groupId>io.hyperfoil.tools</groupId>
+                            <artifactId>jjq-mapper-processor</artifactId>
+                            <version>${lib.jjq}</version>
                         </path>
                     </annotationProcessorPaths>
                 </configuration>
@@ -690,16 +688,6 @@
                     <artifactId>quarkus-oidc-proxy</artifactId>
                     <version>${quarkiverse.oidc-proxy}</version>
                 </dependency>
-                <dependency>
-                    <groupId>io.quarkiverse.roq</groupId>
-                    <artifactId>quarkus-roq</artifactId>
-                    <version>${quarkiverse.roq}</version>
-                </dependency>
-                <dependency>
-                    <groupId>io.quarkiverse.roq</groupId>
-                    <artifactId>quarkus-roq-generator</artifactId>
-                    <version>${quarkiverse.roq}</version>
-                </dependency>
             </dependencies>
             <build>
                 <plugins>
@@ -722,6 +710,40 @@
                             </execution>
                         </executions>
                     </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <profile>
+            <!-- Documentation site (Roq). Parked until Roq ships a Quarkus 4
+                 release: quarkus.roq 2.x is built against Quarkus 3/Vert.x 4
+                 (upstream issue quarkus-roq#1426). Combine with the web
+                 profile: mvn -Pweb,docs (activating docs deactivates the
+                 activeByDefault web profile). -->
+            <id>docs</id>
+            <activation>
+                <property>
+                    <name>docs</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.quarkiverse.roq</groupId>
+                    <artifactId>quarkus-roq</artifactId>
+                    <version>${quarkiverse.roq}</version>
+                </dependency>
+                <dependency>
+                    <groupId>io.quarkiverse.roq</groupId>
+                    <artifactId>quarkus-roq-frontmatter</artifactId>
+                    <version>${quarkiverse.roq}</version>
+                </dependency>
+                <dependency>
+                    <groupId>io.quarkiverse.roq</groupId>
+                    <artifactId>quarkus-roq-generator</artifactId>
+                    <version>${quarkiverse.roq}</version>
+                </dependency>
+            </dependencies>
+            <build>
+                <plugins>
                     <plugin>
                         <artifactId>maven-resources-plugin</artifactId>
                         <version>${build.maven-resources-plugin}</version>
@@ -749,6 +771,80 @@
                                 </configuration>
                             </execution>
                         </executions>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.codehaus.mojo</groupId>
+                        <artifactId>build-helper-maven-plugin</artifactId>
+                        <version>${build.build-helper-maven-plugin}</version>
+                        <executions>
+                            <execution>
+                                <id>add-docs-source</id>
+                                <goals>
+                                    <goal>add-source</goal>
+                                </goals>
+                                <phase>generate-sources</phase>
+                                <configuration>
+                                    <sources>
+                                        <source>src/docs/java</source>
+                                    </sources>
+                                </configuration>
+                            </execution>
+                            <execution>
+                                <id>add-docs-resources</id>
+                                <goals>
+                                    <goal>add-resource</goal>
+                                </goals>
+                                <phase>generate-resources</phase>
+                                <configuration>
+                                    <resources>
+                                        <resource>
+                                            <directory>src/docs/resources</directory>
+                                        </resource>
+                                    </resources>
+                                </configuration>
+                            </execution>
+                        </executions>
+                    </plugin>
+                </plugins>
+            </build>
+        </profile>
+        <profile>
+            <!-- Opt-in JDK 27+ Vector API acceleration via jjq-vector (not compatible
+                 with GraalVM native image or JDK < 27). Combine with cli or web:
+                 mvn package -Pcli,vector -Dh5m.cli.native=false
+                 mvn test -Pweb,vector
+                 At runtime pass the add-modules jdk.incubator.vector JVM flag. -->
+            <id>vector</id>
+            <activation>
+                <property>
+                    <name>vector</name>
+                </property>
+            </activation>
+            <dependencies>
+                <dependency>
+                    <groupId>io.hyperfoil.tools</groupId>
+                    <artifactId>jjq-vector</artifactId>
+                    <version>${lib.jjq}</version>
+                    <scope>runtime</scope>
+                </dependency>
+            </dependencies>
+            <build>
+                <plugins>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-failsafe-plugin</artifactId>
+                        <version>${build.maven-failsafe-plugin}</version>
+                        <configuration>
+                            <argLine>@{argLine} --add-modules jdk.incubator.vector</argLine>
+                        </configuration>
+                    </plugin>
+                    <plugin>
+                        <groupId>org.apache.maven.plugins</groupId>
+                        <artifactId>maven-surefire-plugin</artifactId>
+                        <version>${build.maven-surefire-plugin}</version>
+                        <configuration>
+                            <argLine>@{argLine} --add-modules jdk.incubator.vector</argLine>
+                        </configuration>
                     </plugin>
                 </plugins>
             </build>

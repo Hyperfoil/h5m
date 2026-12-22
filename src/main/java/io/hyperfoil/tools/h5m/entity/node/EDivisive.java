@@ -45,11 +45,11 @@ public class EDivisive extends NodeEntity implements DetectionNode {
     public EDivisive(String name, EDivisiveConfig ed) {
         super(name, "");
         config = new Json();
-        config.set(WINDOW_LEN, ed.windowLen());
-        config.set(MAX_PVALUE, ed.maxPvalue());
-        config.set(MIN_MAGNITUDE, ed.minMagnitude());
-        config.set(MAX_SERIES_LENGTH, ed.maxSeriesLength());
-        if (ed.fingerprintFilter() != null) config.set(FINGERPRINT_FILTER, ed.fingerprintFilter());
+        config().set(WINDOW_LEN, ed.windowLen());
+        config().set(MAX_PVALUE, ed.maxPvalue());
+        config().set(MIN_MAGNITUDE, ed.minMagnitude());
+        config().set(MAX_SERIES_LENGTH, ed.maxSeriesLength());
+        if (ed.fingerprintFilter() != null) config().set(FINGERPRINT_FILTER, ed.fingerprintFilter());
         operation = config.toString();
     }
 
@@ -67,6 +67,13 @@ public class EDivisive extends NodeEntity implements DetectionNode {
                 config = new Json();
             }
         }
+    }
+
+    private Json config() {
+        if (config == null || config.isEmpty()) {
+            loadConfig();
+        }
+        return config;
     }
 
     public void setNodes(NodeEntity fingerprint, NodeEntity groupBy, NodeEntity range, NodeEntity domain) {
@@ -104,57 +111,57 @@ public class EDivisive extends NodeEntity implements DetectionNode {
 
     @Transient
     public int getWindowLen() {
-        return (int) config.getLong(WINDOW_LEN, DEFAULT_WINDOW_LEN);
+        return (int) config().getLong(WINDOW_LEN, DEFAULT_WINDOW_LEN);
     }
 
     public void setWindowLen(int windowLen) {
-        config.set(WINDOW_LEN, windowLen);
+        config().set(WINDOW_LEN, windowLen);
         operation = config.toString();
     }
 
     @Transient
     public double getMaxPvalue() {
-        Object val = config.get(MAX_PVALUE);
+        Object val = config().get(MAX_PVALUE);
         if (val instanceof Number n) return n.doubleValue();
         return DEFAULT_MAX_PVALUE;
     }
 
     public void setMaxPvalue(double maxPvalue) {
-        config.set(MAX_PVALUE, maxPvalue);
+        config().set(MAX_PVALUE, maxPvalue);
         operation = config.toString();
     }
 
     @Transient
     public double getMinMagnitude() {
-        Object val = config.get(MIN_MAGNITUDE);
+        Object val = config().get(MIN_MAGNITUDE);
         if (val instanceof Number n) return n.doubleValue();
         return DEFAULT_MIN_MAGNITUDE;
     }
 
     public void setMinMagnitude(double minMagnitude) {
-        config.set(MIN_MAGNITUDE, minMagnitude);
+        config().set(MIN_MAGNITUDE, minMagnitude);
         operation = config.toString();
     }
 
     @Transient
     public int getMaxSeriesLength() {
-        return (int) config.getLong(MAX_SERIES_LENGTH, DEFAULT_MAX_SERIES_LENGTH);
+        return (int) config().getLong(MAX_SERIES_LENGTH, DEFAULT_MAX_SERIES_LENGTH);
     }
 
     public void setMaxSeriesLength(int maxSeriesLength) {
-        config.set(MAX_SERIES_LENGTH, maxSeriesLength);
+        config().set(MAX_SERIES_LENGTH, maxSeriesLength);
         operation = config.toString();
     }
 
     @Override
     @Transient
     public String getFingerprintFilter() {
-        return config.getString(FINGERPRINT_FILTER);
+        return config().getString(FINGERPRINT_FILTER);
     }
 
     @Override
     public void setFingerprintFilter(String fingerprintFilter) {
-        config.set(FINGERPRINT_FILTER, fingerprintFilter);
+        config().set(FINGERPRINT_FILTER, fingerprintFilter);
         operation = config.toString();
     }
 

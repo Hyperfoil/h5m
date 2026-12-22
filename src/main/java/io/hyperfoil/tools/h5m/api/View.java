@@ -5,8 +5,10 @@ import jakarta.validation.constraints.Pattern;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
 
 import java.util.List;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 @Schema(description = "A configured view that defines which node values to display as columns")
+@JqMapped
 public record View(
         @Schema(description = "Unique view ID") Long id,
         @Schema(description = "View name") @NotEmpty

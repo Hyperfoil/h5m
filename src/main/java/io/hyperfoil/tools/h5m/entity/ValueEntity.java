@@ -10,13 +10,8 @@ import org.hibernate.annotations.Cache;
 import org.hibernate.annotations.CacheConcurrencyStrategy;
 import org.hibernate.annotations.CreationTimestamp;
 import org.hibernate.annotations.Immutable;
-import io.hyperfoil.tools.jjq.jakarta.JqValueJavaType;
-import io.hyperfoil.tools.jjq.jakarta.JqValueJdbcType;
-import org.hibernate.annotations.JavaType;
-import org.hibernate.annotations.JdbcType;
-import org.hibernate.annotations.Mutability;
+import io.hyperfoil.tools.jjq.jakarta.JqValueColumn;
 import org.hibernate.annotations.NativeGenerator;
-import org.hibernate.type.descriptor.java.Immutability;
 
 import java.time.LocalDateTime;
 import java.util.*;
@@ -37,10 +32,8 @@ public class ValueEntity extends PanacheEntityBase {
     public Long id;
 
     @Column(columnDefinition = "BYTEA")
-    @JdbcType(JqValueJdbcType.class)
-    @JavaType(JqValueJavaType.class)
+    @JqValueColumn(lazy = true)
     @Basic(fetch = FetchType.LAZY)
-    @Mutability(Immutability.class)
     public JqValue data;
 
     //not yet used but the idea is to sort multiple values based on idx to preserve node output order for next nodes input
@@ -73,7 +66,7 @@ public class ValueEntity extends PanacheEntityBase {
             joinColumns = @JoinColumn(name = "child_id"),
             inverseJoinColumns = @JoinColumn(name = "parent_id"),
             uniqueConstraints = @UniqueConstraint(columnNames = {"child_id", "parent_id"}),
-            indexes = @Index(name = "idx_value_edge_parent", columnList = "parent_id")
+            indexes = @Index(name = "idx_value_edge_parent", columnList = "parent_id, child_id")
     )
     @OrderColumn(name = "idx")
     @Cache(usage = CacheConcurrencyStrategy.READ_ONLY)

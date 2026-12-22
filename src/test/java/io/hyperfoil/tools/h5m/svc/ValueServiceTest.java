@@ -9,14 +9,22 @@ import io.hyperfoil.tools.h5m.entity.NodeGroupEntity;
 import io.hyperfoil.tools.h5m.entity.ValueEntity;
 import io.hyperfoil.tools.h5m.entity.mapper.ApiMapper;
 import io.hyperfoil.tools.h5m.entity.mapper.CycleAvoidingContext;
+import io.hyperfoil.tools.h5m.entity.node.FingerprintNode;
 import io.hyperfoil.tools.h5m.entity.node.JqNode;
+import io.hyperfoil.tools.h5m.entity.node.RelativeDifference;
 import io.hyperfoil.tools.h5m.entity.node.RootNode;
+import io.hyperfoil.tools.h5m.provided.DatabaseEngine;
 import io.hyperfoil.tools.yaup.HashedLists;
 import io.quarkus.test.junit.QuarkusTest;
 import jakarta.inject.Inject;
 import jakarta.persistence.EntityManager;
 import jakarta.transaction.*;
+import org.hibernate.Session;
+import org.hibernate.SessionFactory;
+import org.hibernate.stat.Statistics;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Disabled;
+import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 
 import java.io.InputStream;
@@ -50,6 +58,9 @@ public class ValueServiceTest extends FreshDb {
 
     @Inject
     WorkService workService;
+
+    @Inject
+    DatabaseEngine db;
 
     @Test
     public void getRangeValueForDistinctDomainValues_count_missing_domain() throws HeuristicRollbackException, SystemException, HeuristicMixedException, RollbackException, NotSupportedException {
@@ -2802,6 +2813,292 @@ public class ValueServiceTest extends FreshDb {
         assertEquals("b151", ValueService.uploadLabel(JqValues.parse("{\"env\":{\"BUILD_ID\":151}}"), 7));
         assertEquals("#7", ValueService.uploadLabel(JqValues.parse("{}"), 7));
         assertEquals("#7", ValueService.uploadLabel(null, 7));
+    }
+
+    @Test
+    @Tag("postgresql-only") // SQLite uses IDENTITY (EntityIdentityInsertAction), which does not cache on insert
+    public void secondLevelCacheServesLazyValueDataWithoutDbRoundTrip() throws Exception {
+        Assumptions.assumeFalse(db.isSQLite(), "SQLite uses IDENTITY insert which does not populate 2LC on insert");
+        JqValue payload = JqValues.parse("{\"hello\":\"world\",\"n\":42}");
+        Long rootId;
+        Long childId;
+
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity childNode = new JqNode("child", ".hello", rootNode);
+        childNode.persist();
+        ValueEntity rootVal = valueService.create(new ValueEntity(null, rootNode, payload));
+        ValueEntity childVal = valueService.create(new ValueEntity(null, childNode, JqString.of("world"), List.of(rootVal)));
+        tm.commit();
+        rootId = rootVal.id;
+        childId = childVal.id;
+
+        SessionFactory sf = em.getEntityManagerFactory().unwrap(SessionFactory.class);
+        Statistics stats = sf.getStatistics();
+        boolean prevStats = stats.isStatisticsEnabled();
+        stats.setStatisticsEnabled(true);
+        try {
+            // Tx 2: findMultiple should serve both ValueEntity instances AND their lazy data from 2LC
+            stats.clear();
+            tm.begin();
+            List<ValueEntity> loaded = em.unwrap(Session.class)
+                    .findMultiple(ValueEntity.class, List.of(rootId, childId));
+            long afterFindSql = stats.getPrepareStatementCount();
+            assertTrue(org.hibernate.Hibernate.isPropertyInitialized(loaded.get(0), "data"),
+                    "root.data should be initialized directly from 2LC (HHH-20773)");
+            assertTrue(org.hibernate.Hibernate.isPropertyInitialized(loaded.get(1), "data"),
+                    "child.data should be initialized directly from 2LC (HHH-20773)");
+            assertEquals(2, loaded.size());
+            assertEquals(payload, loaded.get(0).data);
+            long afterRootDataSql = stats.getPrepareStatementCount();
+            assertEquals(JqString.of("world"), loaded.get(1).data);
+            long afterChildDataSql = stats.getPrepareStatementCount();
+            assertEquals(1, loaded.get(1).sources.size());
+            tm.commit();
+            assertTrue(stats.getSecondLevelCacheHitCount() > 0, "Expected 2LC hits");
+            assertEquals(0, afterRootDataSql - afterFindSql, "Expected zero SQL for root.data");
+            assertEquals(0, afterChildDataSql - afterRootDataSql, "Expected zero SQL for child.data");
+
+            // Tx 3: a JPQL query without lazy data must NOT overwrite the complete 2LC entry (minimal_puts=true)
+            tm.begin();
+            em.createQuery("SELECT v FROM value v LEFT JOIN FETCH v.sources WHERE v.id = :id", ValueEntity.class)
+                    .setParameter("id", rootId)
+                    .getSingleResult();
+            tm.commit();
+
+            // Tx 4: 2LC must still serve lazy data (and cached sources) with zero SQL statements
+            stats.clear();
+            tm.begin();
+            ValueEntity reloaded = em.unwrap(Session.class)
+                    .findMultiple(ValueEntity.class, List.of(rootId)).getFirst();
+            assertTrue(org.hibernate.Hibernate.isPropertyInitialized(reloaded, "data"),
+                    "root.data must remain cached after JPQL load");
+            assertEquals(payload, reloaded.data);
+            tm.commit();
+            assertEquals(0, stats.getPrepareStatementCount(),
+                    "Expected minimal_puts=true to protect cached lazy data from JPQL overwrite");
+        } finally {
+            stats.setStatisticsEnabled(prevStats);
+        }
+    }
+
+    @Test
+    public void nullifyEphemeralDataEvictsOnlyNullifiedIdsFromCache() throws Exception {
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity midNode = new JqNode("mid", ".mid", rootNode);
+        midNode.persist();
+        NodeEntity leafNode = new JqNode("leaf", ".x", midNode);
+        leafNode.persist();
+
+        ValueEntity root1 = valueService.create(new ValueEntity(null, rootNode, JqValues.parse("{\"mid\":{\"x\":1}}")));
+        ValueEntity mid1 = valueService.create(new ValueEntity(null, midNode, JqValues.parse("{\"x\":1}"), List.of(root1)));
+        ValueEntity leaf1 = valueService.create(new ValueEntity(null, leafNode, JqNumber.of(1), List.of(mid1)));
+
+        ValueEntity root2 = valueService.create(new ValueEntity(null, rootNode, JqValues.parse("{\"mid\":{\"x\":2}}")));
+        ValueEntity mid2 = valueService.create(new ValueEntity(null, midNode, JqValues.parse("{\"x\":2}"), List.of(root2)));
+        tm.commit();
+
+        // Prime 2LC on backends using IDENTITY insert (SQLite) where insert does not populate 2LC
+        tm.begin();
+        em.unwrap(Session.class).findMultiple(ValueEntity.class, List.of(root1.id, mid1.id, leaf1.id, root2.id, mid2.id));
+        tm.commit();
+
+        jakarta.persistence.Cache cache = em.getEntityManagerFactory().getCache();
+        assertTrue(cache.contains(ValueEntity.class, mid1.id));
+        assertTrue(cache.contains(ValueEntity.class, root2.id));
+        assertTrue(cache.contains(ValueEntity.class, mid2.id));
+
+        int nullified = valueService.nullifyEphemeralData(root1.id);
+        assertEquals(1, nullified, "Only mid1 should be nullified");
+
+        // mid1 must be evicted (and read back null data), while concurrent run 2 remains cached
+        assertFalse(cache.contains(ValueEntity.class, mid1.id), "Nullified mid1 must be evicted from 2LC");
+        assertTrue(cache.contains(ValueEntity.class, root2.id), "In-flight root2 must stay in 2LC");
+        assertTrue(cache.contains(ValueEntity.class, mid2.id), "In-flight mid2 must stay in 2LC");
+        assertTrue(cache.contains(ValueEntity.class, leaf1.id), "Non-ephemeral leaf1 must stay in 2LC");
+        assertNull(valueService.getValueData(mid1.id), "mid1 data should now be null in DB");
+    }
+
+    @Test
+    public void evictCompletedUploadCacheEvictsRootGroupByAndLeavesWhileKeepingAnalysisWarm() throws Exception {
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity datasetNode = new JqNode("dataset", ".ds", rootNode);
+        datasetNode.persist();
+        NodeEntity leafNode = new JqNode("pcp", ".pcp", datasetNode);
+        leafNode.persist();
+        NodeEntity fpLabelNode = new JqNode("env", ".env", datasetNode);
+        fpLabelNode.persist();
+        FingerprintNode fpNode = new FingerprintNode("fp", "", List.of(fpLabelNode));
+        fpNode.persist();
+        NodeEntity rangeNode = new JqNode("score", ".score", datasetNode);
+        rangeNode.persist();
+        NodeEntity domainNode = new JqNode("ts", ".ts", datasetNode);
+        domainNode.persist();
+        RelativeDifference rdNode = new RelativeDifference("rd", "");
+        rdNode.setNodes(fpNode, datasetNode, rangeNode, domainNode);
+        rdNode.persist();
+
+        // Upload 1 (completed)
+        ValueEntity root1 = valueService.create(new ValueEntity(null, rootNode, JqValues.parse("{\"ds\":{\"score\":10}}")));
+        ValueEntity dataset1 = valueService.create(new ValueEntity(null, datasetNode, JqValues.parse("{\"score\":10}"), List.of(root1)));
+        ValueEntity leaf1 = valueService.create(new ValueEntity(null, leafNode, JqValues.parse("[1,2,3]"), List.of(dataset1)));
+        ValueEntity fpLabel1 = valueService.create(new ValueEntity(null, fpLabelNode, JqString.of("prod"), List.of(dataset1)));
+        ValueEntity fp1 = valueService.create(new ValueEntity(null, fpNode, JqValues.parse("{\"env\":\"prod\"}"), List.of(fpLabel1)));
+        ValueEntity range1 = valueService.create(new ValueEntity(null, rangeNode, JqNumber.of(10), List.of(dataset1)));
+        ValueEntity domain1 = valueService.create(new ValueEntity(null, domainNode, JqNumber.of(1000), List.of(dataset1)));
+        ValueEntity rd1 = valueService.create(new ValueEntity(null, rdNode, JqValues.parse("{\"change\":false}"), List.of(fp1, dataset1, range1, domain1)));
+
+        // Upload 2 (concurrent in-flight)
+        ValueEntity root2 = valueService.create(new ValueEntity(null, rootNode, JqValues.parse("{\"ds\":{\"score\":20}}")));
+        ValueEntity dataset2 = valueService.create(new ValueEntity(null, datasetNode, JqValues.parse("{\"score\":20}"), List.of(root2)));
+        ValueEntity leaf2 = valueService.create(new ValueEntity(null, leafNode, JqValues.parse("[4,5,6]"), List.of(dataset2)));
+        tm.commit();
+
+        // Prime 2LC on backends using IDENTITY insert (SQLite)
+        tm.begin();
+        em.unwrap(Session.class).findMultiple(ValueEntity.class, List.of(
+                root1.id, dataset1.id, leaf1.id, fpLabel1.id, fp1.id, range1.id, domain1.id, rd1.id,
+                root2.id, dataset2.id, leaf2.id));
+        tm.commit();
+
+        org.hibernate.Cache hibernateCache = em.getEntityManagerFactory()
+                .unwrap(SessionFactory.class)
+                .getCache();
+        String sourcesRole = ValueEntity.class.getName() + ".sources";
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, root1.id));
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, dataset1.id));
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, leaf1.id));
+        assertTrue(hibernateCache.containsCollection(sourcesRole, leaf1.id));
+
+        int evicted = valueService.evictCompletedUploadCache(root1.id);
+        assertEquals(3, evicted, "Expected root1, dataset1 (groupBy idx=1), and leaf1 to be evicted");
+
+        // Completed upload's root, groupBy dataset, and non-analysis leaf must be evicted from entity & collection 2LC
+        assertFalse(hibernateCache.containsEntity(ValueEntity.class, root1.id), "Completed root1 must be evicted");
+        assertFalse(hibernateCache.containsEntity(ValueEntity.class, dataset1.id), "Completed groupBy dataset1 must be evicted");
+        assertFalse(hibernateCache.containsEntity(ValueEntity.class, leaf1.id), "Completed non-analysis leaf1 must be evicted");
+        assertFalse(hibernateCache.containsCollection(sourcesRole, dataset1.id), "dataset1.sources must be evicted");
+        assertFalse(hibernateCache.containsCollection(sourcesRole, leaf1.id), "leaf1.sources must be evicted");
+
+        // Analysis nodes and their range/domain/fingerprint sources must remain warm in 2LC
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, fpLabel1.id), "fp source fpLabel1 must stay cached");
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, fp1.id), "fp1 must stay cached");
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, range1.id), "range1 must stay cached");
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, domain1.id), "domain1 must stay cached");
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, rd1.id), "rd1 must stay cached");
+
+        // Concurrent in-flight upload 2 must remain untouched in 2LC
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, root2.id), "In-flight root2 must stay cached");
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, dataset2.id), "In-flight dataset2 must stay cached");
+        assertTrue(hibernateCache.containsEntity(ValueEntity.class, leaf2.id), "In-flight leaf2 must stay cached");
+
+        // DB payloads remain intact and reload cleanly on cache miss
+        assertEquals(JqValues.parse("{\"ds\":{\"score\":10}}"), valueService.getValueData(root1.id));
+        assertEquals(JqValues.parse("{\"score\":10}"), valueService.getValueData(dataset1.id));
+        assertEquals(JqValues.parse("[1,2,3]"), valueService.getValueData(leaf1.id));
+
+        // nullifyEphemeralData must nullify groupBy dataset1 (edge idx=1 of rd, with non-analysis
+        // children) while protecting fpLabel1, fp1, range1 (idx=2), domain1 (idx=3), rd1, and leaf1
+        int nullified = valueService.nullifyEphemeralData(root1.id);
+        assertEquals(1, nullified, "Only intermediate groupBy dataset1 should be nullified");
+        assertNull(valueService.getValueData(dataset1.id), "groupBy dataset1 should be nullified");
+        assertNotNull(valueService.getValueData(root1.id), "root1 must remain intact");
+        assertNotNull(valueService.getValueData(leaf1.id), "leaf1 must remain intact");
+        assertNotNull(valueService.getValueData(fpLabel1.id), "fp source fpLabel1 must remain intact");
+        assertNotNull(valueService.getValueData(fp1.id), "fp1 must remain intact");
+        assertNotNull(valueService.getValueData(range1.id), "range1 must remain intact");
+        assertNotNull(valueService.getValueData(domain1.id), "domain1 must remain intact");
+        assertNotNull(valueService.getValueData(rd1.id), "rd1 must remain intact");
+    }
+
+    @Test
+    public void getRangeValueForDistinctDomainValues_adaptiveRangeFirstMultiHopFingerprint() throws Exception {
+        // Build a DAG where fingerprint sits deeper below dataset (groupBy) than rangeNode,
+        // exercising the adaptive range-first SQL path on both PostgreSQL and SQLite.
+        tm.begin();
+        NodeEntity rootNode = new RootNode();
+        rootNode.persist();
+        NodeEntity datasetNode = new JqNode("dataset", ".ds", rootNode);
+        datasetNode.persist();
+        NodeEntity rangeNode = new JqNode("metric", ".metric", datasetNode);
+        rangeNode.persist();
+        NodeEntity domainNode = new JqNode("ts", ".ts", datasetNode);
+        domainNode.persist();
+        NodeEntity fpMid1 = new JqNode("fpMid1", ".meta", datasetNode);
+        fpMid1.persist();
+        NodeEntity fpMid2 = new JqNode("fpMid2", ".env", fpMid1);
+        fpMid2.persist();
+        FingerprintNode fpNode = new FingerprintNode("fp", "", List.of(fpMid2));
+        fpNode.persist();
+
+        JqValue fpProd = JqValues.parse("{\"env\":\"prod\"}");
+        JqValue fpStaging = JqValues.parse("{\"env\":\"staging\"}");
+
+        // Helper records: (ts, metric, fp) — includes two datasets at ts=20, a staging dataset
+        // at ts=25 (must be filtered out), and a prod dataset at ts=35 without any metric value.
+        long[][] prodSpecs = {
+                {10, 100},
+                {20, 200},
+                {20, 250},
+                {30, 300},
+                {40, 400}
+        };
+        for (long[] spec : prodSpecs) {
+            ValueEntity r = valueService.create(new ValueEntity(null, rootNode, JqValues.parse("{}")));
+            ValueEntity ds = valueService.create(new ValueEntity(null, datasetNode, null, List.of(r)));
+            valueService.create(new ValueEntity(null, rangeNode, JqNumber.of(spec[1]), List.of(ds)));
+            valueService.create(new ValueEntity(null, domainNode, JqNumber.of(spec[0]), List.of(ds)));
+            ValueEntity m1 = valueService.create(new ValueEntity(null, fpMid1, JqValues.parse("{}"), List.of(ds)));
+            ValueEntity m2 = valueService.create(new ValueEntity(null, fpMid2, JqString.of("prod"), List.of(m1)));
+            valueService.create(new ValueEntity(null, fpNode, fpProd, List.of(m2)));
+        }
+
+        // Different fingerprint at ts=25 (must not appear in prod window)
+        ValueEntity rStage = valueService.create(new ValueEntity(null, rootNode, JqValues.parse("{}")));
+        ValueEntity dsStage = valueService.create(new ValueEntity(null, datasetNode, null, List.of(rStage)));
+        valueService.create(new ValueEntity(null, rangeNode, JqNumber.of(999), List.of(dsStage)));
+        valueService.create(new ValueEntity(null, domainNode, JqNumber.of(25), List.of(dsStage)));
+        ValueEntity m1Stage = valueService.create(new ValueEntity(null, fpMid1, JqValues.parse("{}"), List.of(dsStage)));
+        ValueEntity m2Stage = valueService.create(new ValueEntity(null, fpMid2, JqString.of("staging"), List.of(m1Stage)));
+        valueService.create(new ValueEntity(null, fpNode, fpStaging, List.of(m2Stage)));
+
+        // Prod dataset at ts=35 with no rangeNode value (must not appear)
+        ValueEntity rNoRange = valueService.create(new ValueEntity(null, rootNode, JqValues.parse("{}")));
+        ValueEntity dsNoRange = valueService.create(new ValueEntity(null, datasetNode, null, List.of(rNoRange)));
+        valueService.create(new ValueEntity(null, domainNode, JqNumber.of(35), List.of(dsNoRange)));
+        ValueEntity m1NoRange = valueService.create(new ValueEntity(null, fpMid1, JqValues.parse("{}"), List.of(dsNoRange)));
+        ValueEntity m2NoRange = valueService.create(new ValueEntity(null, fpMid2, JqString.of("prod"), List.of(m1NoRange)));
+        valueService.create(new ValueEntity(null, fpNode, fpProd, List.of(m2NoRange)));
+        tm.commit();
+
+        tm.begin();
+        HashedLists<JqValue, ValueService.GroupRangeValue> window =
+                valueService.getRangeValueForDistinctDomainValues(
+                        rangeNode.id, domainNode.id, JqNumber.of(30),
+                        fpNode.id, fpProd, datasetNode.id, 1, 1);
+        assertEquals(List.of(JqNumber.of(20), JqNumber.of(30), JqNumber.of(40)),
+                new ArrayList<>(window.keys()),
+                "Window before=1, after=1 around 30 should contain [20, 30, 40]");
+        Set<Long> valsAt20 = window.get(JqNumber.of(20)).stream()
+                .map(grv -> grv.rangeValue().longValue())
+                .collect(Collectors.toSet());
+        assertEquals(Set.of(200L, 250L), valsAt20, "Both range values at domain 20 must be aggregated");
+        assertEquals(300L, window.get(JqNumber.of(30)).getFirst().rangeValue().longValue());
+        assertEquals(400L, window.get(JqNumber.of(40)).getFirst().rangeValue().longValue());
+
+        HashedLists<JqValue, ValueService.GroupRangeValue> full =
+                valueService.getRangeValueForDistinctDomainValues(
+                        rangeNode.id, domainNode.id, JqNumber.of(30),
+                        fpNode.id, fpProd, datasetNode.id, 10, 10);
+        assertEquals(List.of(JqNumber.of(10), JqNumber.of(20), JqNumber.of(30), JqNumber.of(40)),
+                new ArrayList<>(full.keys()),
+                "Full prod series should exclude staging (25) and missing-range (35)");
+        tm.commit();
     }
 
 }

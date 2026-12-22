@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.h5m.api;
 
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 /**
  * A change detection result. Used by both the upload status endpoint (pull)
@@ -14,6 +15,7 @@ import io.hyperfoil.tools.jjq.value.JqValue;
  * @param data        the full detection value data (ratio, bound, direction, etc.)
  * @param fingerprint fingerprint data extracted from the detection value, or null
  */
+@JqMapped
 public record Change(
         long valueId,
         long nodeId,

@@ -7,7 +7,9 @@ import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.ProxyArray;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
  * GraalVM ProxyArray backed by JqArray.
@@ -24,39 +26,88 @@ import java.util.List;
 public class ProxyJqArray implements ProxyArray {
 
     private final JqArray original;
-    // Mutable backing list, lazily created on first mutation.
+    // Mutable backing list, lazily created on first direct array mutation (set/remove).
     // Contains a mix of JqValue (for scalars/unaccessed elements) and
     // ProxyJqObject/ProxyJqArray (for cached child proxies).
     private List<Object> mutable;
+    // Sparse cache of child proxies created on read while mutable == null,
+    // avoiding a full ArrayList copy on read-only array access.
+    private Map<Integer, Object> childProxies;
+    private boolean mutated;
 
     public ProxyJqArray(JqArray node){
         this.original = node;
     }
 
     /**
-     * Returns the current state as a JqArray, resolving any cached
-     * child proxies and mutable-list changes.
+     * Returns true if this array or any cached child proxy has been mutated.
      */
-    public JqArray getJqArray() {
-        if (mutable == null) {
-            return original;
+    boolean isDirty() {
+        if (mutated) {
+            return true;
         }
-        JqValue[] elements = new JqValue[mutable.size()];
-        for (int i = 0; i < elements.length; i++) {
-            elements[i] = ProxyJqObject.resolveOverlayValue(mutable.get(i));
+        if (childProxies != null) {
+            for (Object val : childProxies.values()) {
+                if (val instanceof ProxyJqObject pObj && pObj.isDirty()) {
+                    return true;
+                }
+                if (val instanceof ProxyJqArray pArr && pArr.isDirty()) {
+                    return true;
+                }
+            }
         }
-        return JqArray.of(elements);
+        if (mutable != null) {
+            for (Object val : mutable) {
+                if (val instanceof ProxyJqObject pObj && pObj.isDirty()) {
+                    return true;
+                }
+                if (val instanceof ProxyJqArray pArr && pArr.isDirty()) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     /**
-     * Lazily initialize the mutable list by copying from the original.
+     * Returns the current state as a JqArray, resolving any cached
+     * child proxies and mutable-list changes. Returns the original JqArray
+     * directly (preserving jjq tape backing) if neither this array nor any
+     * cached child proxy was mutated.
+     */
+    public JqArray getJqArray() {
+        if (!isDirty()) {
+            return original;
+        }
+        if (mutable != null) {
+            JqValue[] elements = new JqValue[mutable.size()];
+            for (int i = 0; i < elements.length; i++) {
+                elements[i] = ProxyJqObject.resolveOverlayValue(mutable.get(i));
+            }
+            return JqArray.ofTrusted(elements);
+        }
+        int len = original.length();
+        JqValue[] elements = new JqValue[len];
+        for (int i = 0; i < len; i++) {
+            Object cached = childProxies != null ? childProxies.get(i) : null;
+            elements[i] = cached != null ? ProxyJqObject.resolveOverlayValue(cached) : original.get(i);
+        }
+        return JqArray.ofTrusted(elements);
+    }
+
+    /**
+     * Lazily initialize the mutable list by copying from the original
+     * and preserving any already-cached child proxies.
      */
     private List<Object> ensureMutable() {
         if (mutable == null) {
-            mutable = new ArrayList<>(original.length());
-            for (int i = 0; i < original.length(); i++) {
-                mutable.add(original.get(i));
+            int len = original.length();
+            mutable = new ArrayList<>(len);
+            for (int i = 0; i < len; i++) {
+                Object cached = childProxies != null ? childProxies.get(i) : null;
+                mutable.add(cached != null ? cached : original.get(i));
             }
+            childProxies = null;
         }
         return mutable;
     }
@@ -81,6 +132,12 @@ public class ProxyJqArray implements ProxyArray {
             return cached;
         }
 
+        if (idx < 0 || idx >= original.length()) {
+            return null;
+        }
+        if (childProxies != null && childProxies.containsKey(idx)) {
+            return childProxies.get(idx);
+        }
         JqValue value = original.get(idx);
         if (value == null || value.isNull()) {
             return null;
@@ -89,13 +146,20 @@ public class ProxyJqArray implements ProxyArray {
     }
 
     /**
-     * Wrap a JqValue for GraalVM and cache it in the mutable list if it's a
-     * proxy type (object/array) so nested mutations are visible.
+     * Wrap a JqValue for GraalVM and cache it if it's a proxy type
+     * (object/array) so nested mutations are visible.
      */
     private Object wrapAndCache(int index, JqValue value) {
         Object wrapped = Util.convertFromJq(value);
         if (wrapped instanceof ProxyJqObject || wrapped instanceof ProxyJqArray) {
-            ensureMutable().set(index, wrapped);
+            if (mutable != null) {
+                mutable.set(index, wrapped);
+            } else {
+                if (childProxies == null) {
+                    childProxies = new HashMap<>();
+                }
+                childProxies.put(index, wrapped);
+            }
         }
         return wrapped;
     }
@@ -104,6 +168,7 @@ public class ProxyJqArray implements ProxyArray {
     public void set(long index, Value value) {
         int idx = (int) index;
         List<Object> list = ensureMutable();
+        mutated = true;
         JqValue jqValue = Util.convertToJqValue(value);
         Object toStore = jqValue != null ? jqValue : JqNull.NULL;
         // Support array growth: fill gaps with null if index is beyond current size
@@ -120,6 +185,7 @@ public class ProxyJqArray implements ProxyArray {
         if (idx < 0 || idx >= list.size()) {
             return false;
         }
+        mutated = true;
         list.remove(idx);
         return true;
     }

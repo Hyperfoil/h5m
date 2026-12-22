@@ -3,9 +3,8 @@ package io.hyperfoil.tools.h5m.entity;
 import io.hyperfoil.tools.h5m.api.NotificationMethod;
 import io.hyperfoil.tools.h5m.api.notification.NotificationConfiguration;
 import io.hyperfoil.tools.h5m.api.notification.NotificationSecret;
+import io.hyperfoil.tools.jjq.mapper.JqMapper;
 import io.quarkus.hibernate.orm.panache.PanacheEntityBase;
-import jakarta.json.bind.Jsonb;
-import jakarta.json.bind.JsonbBuilder;
 import jakarta.persistence.*;
 
 /**
@@ -20,8 +19,13 @@ import jakarta.persistence.*;
 @Table(uniqueConstraints = @UniqueConstraint(columnNames = {"folder_id", "name"}))
 public class NotificationChannelEntity extends PanacheEntityBase {
 
-    /** Shared JSON-B for (de)serializing the typed config/secret to and from their JSON columns. */
-    private static final Jsonb JSONB = JsonbBuilder.create();
+    /**
+     * Shared mapper for (de)serializing the typed config/secret to and from
+     * their JSON columns. Entities are not CDI-managed, so the mapper is
+     * built directly; generated {@code _JqMapping} classes are still picked
+     * up through the naming-convention fallback.
+     */
+    private static final JqMapper MAPPER = JqMapper.builder().build();
 
     @Id
     @GeneratedValue(strategy = GenerationType.IDENTITY)
@@ -99,21 +103,21 @@ public class NotificationChannelEntity extends PanacheEntityBase {
 
     @Transient
     public NotificationConfiguration getConfig() {
-        return configJson == null || configJson.isBlank() ? null : JSONB.fromJson(configJson, NotificationConfiguration.class);
+        return configJson == null || configJson.isBlank() ? null : MAPPER.fromJson(configJson, NotificationConfiguration.class);
     }
 
     @Transient
     public void setConfig(NotificationConfiguration config) {
-        this.configJson = config == null ? null : JSONB.toJson(config);
+        this.configJson = config == null ? null : MAPPER.toJson(config);
     }
 
     @Transient
     public NotificationSecret getSecret() {
-        return secretJson == null || secretJson.isBlank() ? null : JSONB.fromJson(secretJson, NotificationSecret.class);
+        return secretJson == null || secretJson.isBlank() ? null : MAPPER.fromJson(secretJson, NotificationSecret.class);
     }
 
     @Transient
     public void setSecret(NotificationSecret secret) {
-        this.secretJson = secret == null ? null : JSONB.toJson(secret);
+        this.secretJson = secret == null ? null : MAPPER.toJson(secret);
     }
 }
