@@ -205,34 +205,44 @@ public class Work implements Runnable, Comparable<Work>{
 
     @Override
     public boolean equals(Object o){
+        if (this == o) {
+            return true;
+        }
         if(o instanceof Work work){
             if (this.activeNodes == null || work.activeNodes == null
                     || this.sourceNodes == null || work.sourceNodes == null) {
                 return false;
             }
-            boolean sameNodes =  this.activeNodes.containsAll(work.activeNodes) && work.activeNodes.containsAll(this.activeNodes);
-            if(!sameNodes){
+            if (this.activeNodes.size() != work.activeNodes.size()) {
                 return false;
             }
-            if (this.sourceNodes.size() != work.sourceNodes.size()) {
-                return false;
-            }
-            for (int i = 0; i < sourceNodes.size(); i++) {
-                if (!sourceNodes.get(i).equals(work.sourceNodes.get(i))) {
+            if (this.activeNodes.size() == 1 && this.singleActiveNodeId != null && work.singleActiveNodeId != null) {
+                if (!this.singleActiveNodeId.equals(work.singleActiveNodeId)) {
                     return false;
                 }
-            }
-            if(cumulative){
-                return true;
-            }
-            if (this.sourceValueIds == null || work.sourceValueIds == null) {
+            } else if (!this.activeNodes.equals(work.activeNodes)) {
                 return false;
             }
-            if (this.sourceValueIds.size() != work.sourceValueIds.size()) {
+            if (!cumulative) {
+                if (this.sourceValueIds == null || work.sourceValueIds == null) {
+                    return false;
+                }
+                int valSize = this.sourceValueIds.size();
+                if (valSize != work.sourceValueIds.size()) {
+                    return false;
+                }
+                for (int i = 0; i < valSize; i++) {
+                    if (!sourceValueIds.get(i).equals(work.sourceValueIds.get(i))) {
+                        return false;
+                    }
+                }
+            }
+            int srcSize = this.sourceNodes.size();
+            if (srcSize != work.sourceNodes.size()) {
                 return false;
             }
-            for (int i = 0; i < sourceValueIds.size(); i++) {
-                if (!sourceValueIds.get(i).equals(work.sourceValueIds.get(i))) {
+            for (int i = 0; i < srcSize; i++) {
+                if (!sourceNodes.get(i).equals(work.sourceNodes.get(i))) {
                     return false;
                 }
             }
@@ -245,15 +255,25 @@ public class Work implements Runnable, Comparable<Work>{
         if (activeNodes == null) {
             return 0;
         }
-        List<Object> param = new ArrayList<>();
-        param.addAll(activeNodes);
+        int h = 1;
+        if (activeNodes.size() == 1 && singleActiveNodeId != null) {
+            h = 31 * h + (31 + Long.hashCode(singleActiveNodeId));
+        } else {
+            h = 31 * h + activeNodes.hashCode();
+        }
         if (sourceNodes != null) {
-            param.addAll(sourceNodes);
+            for (int i = 0, size = sourceNodes.size(); i < size; i++) {
+                NodeEntity sn = sourceNodes.get(i);
+                h = 31 * h + (sn != null ? sn.hashCode() : 0);
+            }
         }
-        if(!cumulative && sourceValueIds != null) {
-            param.addAll(sourceValueIds);
+        if (!cumulative && sourceValueIds != null) {
+            for (int i = 0, size = sourceValueIds.size(); i < size; i++) {
+                Long id = sourceValueIds.get(i);
+                h = 31 * h + (id != null ? id.hashCode() : 0);
+            }
         }
-        return Objects.hash(param);
+        return h;
     }
 
     @Override

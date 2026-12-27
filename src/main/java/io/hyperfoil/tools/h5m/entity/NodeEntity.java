@@ -203,7 +203,7 @@ public abstract class NodeEntity extends PanacheEntityBase implements Comparable
     @Override
     public final int hashCode(){
         if(id != null){
-            return Objects.hash(id);
+            return 31 + Long.hashCode(id);
         }
         // hash source ids one level deep to avoid recursion on deep graphs
         int sourcesHash = 1;
@@ -211,7 +211,11 @@ public abstract class NodeEntity extends PanacheEntityBase implements Comparable
             Long sourceId = sources.get(i).id;
             sourcesHash = 31 * sourcesHash + (sourceId != null ? Long.hashCode(sourceId) : System.identityHashCode(sources.get(i)));
         }
-        return Objects.hash(name, operation, sourcesHash);
+        int h = 1;
+        h = 31 * h + Objects.hashCode(name);
+        h = 31 * h + Objects.hashCode(operation);
+        h = 31 * h + sourcesHash;
+        return h;
     }
 
     /**
