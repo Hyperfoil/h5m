@@ -23,12 +23,20 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayDeque;
-import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Function;
 
 @CommandDefinition(name = "load-runs", description = "Import run data from a legacy Horreum PostgreSQL database and process through the node graph", generateHelp = true)
 public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
@@ -155,43 +163,86 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                     int completedSinceReport = 0;
                     long windowStart = System.currentTimeMillis();
                     Deque<Long> inFlight = new ArrayDeque<>();
-                    try (ResultSet rs = ps.executeQuery()) {
-                        while (rs.next()) {
-                            if (Thread.interrupted()) throw new InterruptedException("Import interrupted");
-                            Long id = rs.getLong(1);
-                            invocation.println(name + " " + id);
-                            // Parse into a flat JqDocument tape and wrap lazily — avoids
-                            // eager per-node Java object allocation for untouched subtrees
-                            // and enables direct tape-to-bytes serialization on persist.
-                            byte[] bytes = rs.getBytes("data");
-                            JqValue data = JqValues.parseDocument(bytes).toLazyJqValue();
-                            if (batch > 0 && !pause && inFlight.size() >= batch) {
-                                // Sliding-window pipelining: fetch and parse the next run
-                                // on this thread while workers process the in-flight window,
-                                // then wait only for the oldest upload before submitting it.
-                                processingService.awaitIngestion(inFlight.removeFirst(), 10, TimeUnit.MINUTES);
-                                completedSinceReport++;
-                                if (completedSinceReport >= batch) {
-                                    long now = System.currentTimeMillis();
-                                    invocation.println(String.format("batch complete in %.1fs", (now - windowStart) / 1000.0));
-                                    windowStart = now;
-                                    completedSinceReport = 0;
+                    if (pause) {
+                        try (ResultSet rs = ps.executeQuery()) {
+                            while (rs.next()) {
+                                if (Thread.interrupted()) throw new InterruptedException("Import interrupted");
+                                Long id = rs.getLong(1);
+                                invocation.println(name + " " + id);
+                                // Parse into a flat JqDocument tape and wrap lazily — avoids
+                                // eager per-node Java object allocation for untouched subtrees
+                                // and enables direct tape-to-bytes serialization on persist.
+                                byte[] bytes = rs.getBytes("data");
+                                JqValue data = JqValues.parseDocument(bytes).toLazyJqValue();
+                                inFlight.addLast(valueService.createRootValue(folder.id(), data));
+                                count++;
+                                batchCount++;
+                                if (batch > 0 && batchCount >= batch) {
+                                    long batchStart = System.currentTimeMillis();
+                                    invocation.println("waiting for batch of " + batchCount + " to complete");
+                                    while (!inFlight.isEmpty()) {
+                                        processingService.awaitIngestion(inFlight.removeFirst(), 10, TimeUnit.MINUTES);
+                                    }
+                                    invocation.println(String.format("batch complete in %.1fs", (System.currentTimeMillis() - batchStart) / 1000.0));
+                                    invocation.getShell().readLine(new Prompt("Press Enter to continue..."));
+                                    batchCount = 0;
                                 }
-                            }
-                            inFlight.addLast(valueService.createRootValue(folder.id(), data));
-                            count++;
-                            batchCount++;
-                            if (batch > 0 && pause && batchCount >= batch) {
-                                long batchStart = System.currentTimeMillis();
-                                invocation.println("waiting for batch of " + batchCount + " to complete");
-                                while (!inFlight.isEmpty()) {
-                                    processingService.awaitIngestion(inFlight.removeFirst(), 10, TimeUnit.MINUTES);
-                                }
-                                invocation.println(String.format("batch complete in %.1fs", (System.currentTimeMillis() - batchStart) / 1000.0));
-                                invocation.getShell().readLine(new Prompt("Press Enter to continue..."));
-                                batchCount = 0;
                             }
                         }
+                    } else {
+                        // Bounded 3-stage pipeline: dedicated JDBC fetcher overlaps legacy
+                        // DB/TLS reads with background JqDocument parsing and ordered
+                        // createRootValue persistence on this thread.
+                        int prefetchDepth = batch > 0 ? Math.max(2, Math.min(batch, 4)) : 4;
+                        int parseThreads = Math.min(2, Math.max(1, Runtime.getRuntime().availableProcessors() / 2));
+                        int[] loadedCount = new int[1];
+                        int[] completedReport = new int[1];
+                        long[] windowStartRef = new long[] { windowStart };
+                        RunProducer producer = sink -> {
+                            try (ResultSet rs = ps.executeQuery()) {
+                                while (rs.next()) {
+                                    long id = rs.getLong(1);
+                                    byte[] bytes = rs.getBytes("data");
+                                    if (!sink.emit(id, bytes)) {
+                                        break;
+                                    }
+                                }
+                            }
+                        };
+                        Runnable cancelQuery = () -> {
+                            try {
+                                ps.cancel();
+                            } catch (Exception ignored) {
+                            }
+                        };
+                        processPipelined(
+                                producer,
+                                cancelQuery,
+                                bytes -> JqValues.parseDocument(bytes).toLazyJqValue(),
+                                prefetchDepth,
+                                parseThreads,
+                                (id, parsedSupplier) -> {
+                                    if (Thread.interrupted()) throw new InterruptedException("Import interrupted");
+                                    invocation.println(name + " " + id);
+                                    if (batch > 0 && inFlight.size() >= batch) {
+                                        // Sliding-window pipelining: wait only for the oldest
+                                        // upload while background threads fetch/parse ahead.
+                                        processingService.awaitIngestion(inFlight.removeFirst(), 10, TimeUnit.MINUTES);
+                                        completedReport[0]++;
+                                        if (completedReport[0] >= batch) {
+                                            long now = System.currentTimeMillis();
+                                            invocation.println(String.format("batch complete in %.1fs", (now - windowStartRef[0]) / 1000.0));
+                                            windowStartRef[0] = now;
+                                            completedReport[0] = 0;
+                                        }
+                                    }
+                                    JqValue data = parsedSupplier.get();
+                                    inFlight.addLast(valueService.createRootValue(folder.id(), data));
+                                    loadedCount[0]++;
+                                });
+                        count = loadedCount[0];
+                        completedSinceReport = completedReport[0];
+                        windowStart = windowStartRef[0];
                     }
                     // Wait for any remaining uploads
                     if (!inFlight.isEmpty()) {
@@ -218,5 +269,185 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
             ds.close();
         }
         return CommandResult.SUCCESS;
+    }
+
+    @FunctionalInterface
+    interface RawRunSink {
+        boolean emit(long id, byte[] bytes) throws InterruptedException;
+    }
+
+    @FunctionalInterface
+    interface RunProducer {
+        void produce(RawRunSink sink) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface CheckedSupplier<T> {
+        T get() throws Exception;
+    }
+
+    @FunctionalInterface
+    interface ParsedRunConsumer {
+        void accept(long id, CheckedSupplier<JqValue> parsed) throws Exception;
+    }
+
+    private record PendingRun(long id, Future<JqValue> parsed) {}
+
+    private static final PendingRun END_OF_STREAM = new PendingRun(-1L, null);
+
+    /**
+     * Runs a bounded 3-stage pipeline: a dedicated producer thread streams raw rows,
+     * a fixed parse pool parses them into lazy {@link JqValue} instances concurrently,
+     * and the calling thread consumes results in strict producer order.
+     */
+    static void processPipelined(RunProducer producer,
+                                 Runnable cancelSource,
+                                 Function<byte[], JqValue> parser,
+                                 int prefetchDepth,
+                                 int parseThreads,
+                                 ParsedRunConsumer consumer) throws Exception {
+        if (prefetchDepth < 1) {
+            throw new IllegalArgumentException("prefetchDepth must be >= 1");
+        }
+        if (parseThreads < 1) {
+            throw new IllegalArgumentException("parseThreads must be >= 1");
+        }
+        BlockingQueue<PendingRun> queue = new ArrayBlockingQueue<>(prefetchDepth);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        AtomicBoolean fetchDone = new AtomicBoolean();
+        AtomicReference<Throwable> fetchError = new AtomicReference<>();
+        AtomicInteger parseThreadIdx = new AtomicInteger();
+        ExecutorService parseExecutor = Executors.newFixedThreadPool(parseThreads, r -> {
+            Thread t = new Thread(r, "h5m-legacy-parse-" + parseThreadIdx.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        });
+        Thread fetchThread = new Thread(() -> {
+            RawRunSink sink = (id, bytes) -> {
+                if (cancelled.get()) {
+                    return false;
+                }
+                Future<JqValue> parsed = parseExecutor.submit(() -> parser.apply(bytes));
+                try {
+                    queue.put(new PendingRun(id, parsed));
+                } catch (InterruptedException e) {
+                    parsed.cancel(true);
+                    Thread.currentThread().interrupt();
+                    return false;
+                }
+                return !cancelled.get();
+            };
+            try {
+                producer.produce(sink);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (Throwable t) {
+                if (!cancelled.get()) {
+                    fetchError.compareAndSet(null, t);
+                }
+            } finally {
+                fetchDone.set(true);
+                while (!cancelled.get()) {
+                    try {
+                        if (queue.offer(END_OF_STREAM, 50, TimeUnit.MILLISECONDS)) {
+                            break;
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
+                }
+            }
+        }, "h5m-legacy-fetch");
+        fetchThread.setDaemon(true);
+        fetchThread.start();
+        try {
+            while (true) {
+                PendingRun next = queue.take();
+                if (next == END_OF_STREAM) {
+                    break;
+                }
+                rethrowIfFailed(fetchError.get());
+                consumer.accept(next.id(), () -> awaitFuture(next.parsed()));
+            }
+            rethrowIfFailed(fetchError.get());
+        } finally {
+            cancelled.set(true);
+            if (!fetchDone.get() && cancelSource != null) {
+                try {
+                    cancelSource.run();
+                } catch (Exception ignored) {
+                }
+            }
+            fetchThread.interrupt();
+            drainAndCancel(queue);
+            joinUninterruptibly(fetchThread);
+            drainAndCancel(queue);
+            parseExecutor.shutdownNow();
+            boolean interrupted = false;
+            try {
+                parseExecutor.awaitTermination(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+            } finally {
+                if (interrupted) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+        }
+    }
+
+    private static JqValue awaitFuture(Future<JqValue> future) throws Exception {
+        try {
+            return future.get();
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception ex) {
+                throw ex;
+            }
+            if (cause instanceof Error err) {
+                throw err;
+            }
+            throw new RuntimeException(cause);
+        }
+    }
+
+    private static void rethrowIfFailed(Throwable error) throws Exception {
+        if (error == null) {
+            return;
+        }
+        if (error instanceof Exception ex) {
+            throw ex;
+        }
+        if (error instanceof Error err) {
+            throw err;
+        }
+        throw new RuntimeException(error);
+    }
+
+    private static void drainAndCancel(BlockingQueue<PendingRun> queue) {
+        PendingRun pending;
+        while ((pending = queue.poll()) != null) {
+            if (pending.parsed() != null) {
+                pending.parsed().cancel(true);
+            }
+        }
+    }
+
+    private static void joinUninterruptibly(Thread thread) {
+        boolean interrupted = false;
+        try {
+            while (thread.isAlive()) {
+                try {
+                    thread.join();
+                } catch (InterruptedException e) {
+                    interrupted = true;
+                }
+            }
+        } finally {
+            if (interrupted) {
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 }
