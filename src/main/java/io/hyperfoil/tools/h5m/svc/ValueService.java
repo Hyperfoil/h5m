@@ -1,10 +1,12 @@
 package io.hyperfoil.tools.h5m.svc;
 
+import io.hyperfoil.tools.jjq.value.JqArray;
 import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.h5m.api.UploadSource;
 import io.hyperfoil.tools.h5m.api.Value;
 import io.hyperfoil.tools.h5m.api.svc.ValueServiceInterface;
 import io.hyperfoil.tools.h5m.entity.FolderEntity;
@@ -22,6 +24,7 @@ import io.hyperfoil.tools.h5m.event.ChangeEvent;
 import jakarta.enterprise.event.Observes;
 import jakarta.inject.Inject;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.Query;
 import jakarta.transaction.Transactional;
 import io.hyperfoil.tools.h5m.provided.DatabaseEngine;
 import jakarta.ws.rs.NotFoundException;
@@ -53,6 +56,8 @@ public class ValueService implements ValueServiceInterface {
     ProcessingService processingService;
     @Inject
     WorkService workService;
+    @Inject
+    UploadService uploadService;
 
     // ---- Detection value cache ----
     // In-memory cache of detection values keyed by root value ID (upload ID).
@@ -110,17 +115,58 @@ public class ValueService implements ValueServiceInterface {
     @Override
     @Transactional
     public void purgeValues(){
+        deleteUploads("", Map.of());
         em.createNativeQuery("delete from Value").executeUpdate();
     }
 
-    @Override
+    /**
+     * Deletes the upload metadata owned by the {@code upload} rows a predicate selects,
+     * tags first.
+     * <p>
+     * Every path that removes values has to call this, and call it before deleting the
+     * value rows: an upload shares its primary key with its root value. Neither cascade
+     * can do it instead. The deletes below are native SQL, which bypasses JPA, and the
+     * schema cannot lean on {@code ON DELETE CASCADE} because {@code SqliteConnectionInitializer}
+     * leaves SQLite foreign keys unenforced.
+     *
+     * @param where An SQL predicate over the upload table; empty matches every upload.
+     * @param parameters The named parameters the predicate refers to.
+     */
+    private void deleteUploads(String where, Map<String, Object> parameters) {
+        String filter = where.isEmpty() ? "" : " WHERE " + where;
+        for (String sql : List.of(
+                "DELETE FROM upload_tag WHERE upload_id IN (SELECT id FROM upload" + filter + ")",
+                "DELETE FROM upload" + filter)) {
+            Query query = em.createNativeQuery(sql);
+            parameters.forEach(query::setParameter);
+            query.executeUpdate();
+        }
+    }
+
+    /**
+     * Creates a root value attributed to the test suite. Not on
+     * {@link ValueServiceInterface}: every production caller knows where its upload came
+     * from, so declaring it is not optional there.
+     * <p>
+     * {@code sourceRef} is left null because the method cannot see which test is calling.
+     * Naming the test means passing it from the test itself, which is what will retire
+     * this overload.
+     */
     public long createRootValue(long folderId, JqValue data) {
+        return createRootValue(folderId, data, UploadSource.TEST, null, null);
+    }
+
+    @Override
+    public long createRootValue(long folderId, JqValue data, UploadSource source, String sourceRef, Long size) {
         return workService.callInNewTransaction(() -> {
             FolderEntity folder = em.createQuery(
                     "SELECT f FROM folder f JOIN FETCH f.group g LEFT JOIN FETCH g.sources LEFT JOIN FETCH g.root WHERE f.id = :id",
                     FolderEntity.class
             ).setParameter("id", folderId).getSingleResult();
             ValueEntity newValue = create(new ValueEntity(folder, folder.group.root, data));
+
+            // Exactly one upload record per root value, committed in the same transaction
+            uploadService.createFor(newValue, folder.id, source, sourceRef, size);
 
             ProcessingEntity tracking = new ProcessingEntity(folder.id, null, newValue.id);
             tracking.persist();
@@ -199,6 +245,8 @@ public class ValueService implements ValueServiceInterface {
 
     @Transactional
     public void deleteForFolder(long folderId) {
+        // The denormalized folder_id keeps this off the value table entirely
+        deleteUploads("folder_id = :fid", Map.of("fid", folderId));
         // Bulk delete - no parent count checks needed since entire folder is going away
         em.createNativeQuery("DELETE FROM value_edge WHERE child_id IN (SELECT id FROM value WHERE folder_id = :fid)")
                 .setParameter("fid", folderId).executeUpdate();
@@ -668,12 +716,15 @@ public class ValueService implements ValueServiceInterface {
             }
         }
 
+        Map<Long, List<String>> tagsByRoot = uploadService.tagsByUpload(orderedRoots);
+
         List<JqValue> result = new ArrayList<>();
         for (int i = 0; i < orderedRoots.size(); i++) {
             Long rootId = orderedRoots.get(i);
             JqObject.Builder builder = JqObject.builder();
             builder.put(rangeNode.name, rangeByRoot.get(rootId));
             builder.put(ROOT_FIELD, JqNumber.of(rootId));
+            builder.put(TAGS_FIELD, tagsOf(tagsByRoot, rootId));
             ValueEntity root = rootsById.get(rootId);
             builder.put(UPLOADED_FIELD,
                     JqString.of(uploadLabel(root != null ? root.data : null, i + 1)));
@@ -688,6 +739,15 @@ public class ValueService implements ValueServiceInterface {
 
     /** Row field carrying the short upload identity; see {@link #uploadLabel}. */
     public static final String UPLOADED_FIELD = "_uploaded";
+
+    /** Row field carrying the upload's tags as an array of strings; empty when untagged. */
+    public static final String TAGS_FIELD = "_tags";
+
+    /** The tags of one upload as a JSON array, for a chart row. */
+    private static JqValue tagsOf(Map<Long, List<String>> tagsByRoot, long rootId) {
+        List<String> tags = tagsByRoot.getOrDefault(rootId, List.of());
+        return tags.isEmpty() ? JqArray.EMPTY : JqArray.of(tags.stream().<JqValue>map(JqString::of).toList());
+    }
 
     /**
      * Row field carrying the root (upload) value ID. Synthetic underscore
@@ -868,7 +928,10 @@ public class ValueService implements ValueServiceInterface {
             fpByRoot = valuesByRoot(ancestorSql, fingerprintNodeId);
         }
 
-        // Step 3: Join in Java by root_id, ordered by domain
+        // Step 3: Upload tags for every root, in one query
+        Map<Long, List<String>> tagsByRoot = uploadService.tagsByUpload(rangeByRoot.keySet());
+
+        // Step 4: Join in Java by root_id, ordered by domain
         List<JqValue> result = new ArrayList<>();
         for (DomainEntry de : domainEntries) {
             JqValue rangeVal = rangeByRoot.get(de.rootId());
@@ -877,6 +940,7 @@ public class ValueService implements ValueServiceInterface {
             JqObject.Builder builder = JqObject.builder();
             builder.put(rangeNode.name, rangeVal);
             builder.put(ROOT_FIELD, JqNumber.of(de.rootId()));
+            builder.put(TAGS_FIELD, tagsOf(tagsByRoot, de.rootId()));
             builder.put(domainNode.name, de.value());
             if (fpNode != null) {
                 JqValue fpVal = fpByRoot.get(de.rootId());
@@ -1365,6 +1429,10 @@ public class ValueService implements ValueServiceInterface {
     }
 
     private void deleteValueAndEdges(long valueId) {
+        // Unconditional rather than guarded by a root-node check: this is the one place a
+        // value row is deleted by id, so doing it here is what makes the upload row
+        // impossible to orphan. Non-root ids simply match nothing.
+        deleteUploads("id = :id", Map.of("id", valueId));
         EdgeQueries.deleteParentEdges(em, "value_edge", valueId);
         EdgeQueries.deleteChildEdges(em, "value_edge", valueId);
         em.createNativeQuery("DELETE FROM value WHERE id = :id")

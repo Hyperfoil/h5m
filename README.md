@@ -194,6 +194,7 @@ The existing Horreum entity model (Schemas, Labels, Extractors, Combination Func
 * Node - a data computation / extraction (Extractor, Label, Combination Function, Fingerprint, Change Detection)
 * NodeGroup - a group of nodes that work on the same source data.
 * Value - The output of a Node applied to it's input. A Node can produce multiple values (e.g. Datasets) which will be treated as separate inputs for other nodes.
+* Upload - the provenance of one uploaded run (who, when, and whether it arrived as a file, a URL, or from the CLI) plus the tags and comment a user puts on it. An Upload shares its id with the run's root Value, so the `uploadId` returned by `POST /folder/{id}/upload` is also `GET /upload/{id}`.
 
 ### Nodes
 

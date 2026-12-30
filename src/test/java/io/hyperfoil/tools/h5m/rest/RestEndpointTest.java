@@ -1424,6 +1424,150 @@ public class RestEndpointTest extends FreshDb {
                 .statusCode(204);
     }
 
+    // -- Upload metadata endpoints --
+
+    /** Uploads a raw body and returns the uploadId (the root value id). */
+    private long uploadRaw(long folderId, String json) {
+        return given()
+                .multiPart("raw", json)
+                .when().post("/api/folder/" + folderId + "/upload")
+                .then()
+                .statusCode(200)
+                .extract().as(Long.class);
+    }
+
+    @Test
+    public void upload_records_provenance_of_a_raw_post() {
+        long folderId = createFolder("upload-provenance-rest");
+        long uploadId = uploadRaw(folderId, "{\"key\": \"value\"}");
+
+        given()
+                .when().get("/api/upload/" + uploadId)
+                .then()
+                .statusCode(200)
+                .body("id", equalTo((int) uploadId))
+                .body("folderId", equalTo((int) folderId))
+                .body("uploadedBy", equalTo("test-user"))
+                .body("source", equalTo("RAW"))
+                .body("sourceRef", nullValue())
+                .body("size", equalTo("{\"key\": \"value\"}".length()))
+                .body("uploadedAt", notNullValue())
+                .body("tags", empty())
+                .body("comment", nullValue());
+    }
+
+    @Test
+    public void upload_tag_and_comment_round_trip() {
+        long folderId = createFolder("upload-annotate");
+        long uploadId = uploadRaw(folderId, "{\"key\": \"value\"}");
+
+        given()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(List.of("release", "baseline"))
+                .when().post("/api/upload/" + uploadId + "/tag")
+                .then()
+                .statusCode(200)
+                .body("tags", contains("baseline", "release"));
+
+        given()
+                .contentType(MediaType.TEXT_PLAIN)
+                .body("outlier, network blip")
+                .when().put("/api/upload/" + uploadId + "/comment")
+                .then()
+                .statusCode(200)
+                .body("comment", equalTo("outlier, network blip"));
+
+        // the full object carries provenance, tags and comment together
+        given()
+                .when().get("/api/upload/" + uploadId)
+                .then()
+                .statusCode(200)
+                .body("tags", contains("baseline", "release"))
+                .body("comment", equalTo("outlier, network blip"));
+
+        given()
+                .queryParam("tag", "baseline")
+                .when().delete("/api/upload/" + uploadId + "/tag")
+                .then()
+                .statusCode(200)
+                .body("tags", contains("release"));
+
+        given()
+                .when().delete("/api/upload/" + uploadId + "/comment")
+                .then()
+                .statusCode(200)
+                .body("comment", nullValue());
+
+        // replacing the set drops what is not listed
+        given()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(List.of("nightly"))
+                .when().put("/api/upload/" + uploadId + "/tag")
+                .then()
+                .statusCode(200)
+                .body("tags", contains("nightly"));
+    }
+
+    @Test
+    public void upload_tag_rejects_reserved_name() {
+        long folderId = createFolder("upload-tag-reserved");
+        long uploadId = uploadRaw(folderId, "{\"key\": \"value\"}");
+
+        given()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(List.of("h5m.keep"))
+                .when().post("/api/upload/" + uploadId + "/tag")
+                .then()
+                .statusCode(400);
+    }
+
+    @Test
+    public void upload_unknown_id_is_not_found() {
+        given()
+                .when().get("/api/upload/999999")
+                .then()
+                .statusCode(404);
+    }
+
+    @Test
+    public void upload_tag_rejected_for_non_team_member() {
+        long teamId = teamService.create("upload-owner-team").id();
+        long folderId = folderService.create("upload-team-folder", teamId).id();
+        long uploadId = valueService.createRootValue(folderId, JqValues.parse("{\"key\": \"value\"}"));
+
+        given()
+                .contentType(MediaType.APPLICATION_JSON)
+                .body(List.of("release"))
+                .when().post("/api/upload/" + uploadId + "/tag")
+                .then()
+                .statusCode(403);
+
+        // reading stays open, like the other value endpoints
+        given()
+                .when().get("/api/upload/" + uploadId)
+                .then()
+                .statusCode(200)
+                .body("tags", empty());
+    }
+
+    @Test
+    public void folder_tag_lists_distinct_tags_in_use() {
+        long folderId = createFolder("folder-tags");
+        long first = uploadRaw(folderId, "{\"key\": \"a\"}");
+        long second = uploadRaw(folderId, "{\"key\": \"b\"}");
+
+        given().contentType(MediaType.APPLICATION_JSON).body(List.of("release", "shared"))
+                .when().post("/api/upload/" + first + "/tag").then().statusCode(200);
+        given().contentType(MediaType.APPLICATION_JSON).body(List.of("shared"))
+                .when().post("/api/upload/" + second + "/tag").then().statusCode(200);
+
+        given()
+                .when().get("/api/folder/" + folderId + "/tag")
+                .then()
+                .statusCode(200)
+                .body("", contains("release", "shared"));
+    }
+
     @Test
     public void node_create_rejected_for_non_team_member() {
         long teamId = teamService.create("node-owner-team").id();

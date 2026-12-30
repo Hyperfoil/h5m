@@ -3,6 +3,7 @@ package io.hyperfoil.tools.h5m.svc;
 import io.hyperfoil.tools.h5m.api.Role;
 import io.hyperfoil.tools.h5m.entity.FolderEntity;
 import io.hyperfoil.tools.h5m.entity.NotificationChannelEntity;
+import io.hyperfoil.tools.h5m.entity.UploadEntity;
 import io.quarkus.security.identity.SecurityIdentity;
 import jakarta.enterprise.context.ApplicationScoped;
 import jakarta.inject.Inject;
@@ -49,8 +50,7 @@ public class AuthorizationService {
     @Transactional
     public void requireFolderModify(FolderEntity folder) {
         if (!canModifyFolder(folder)) {
-            throw new ForbiddenException(
-                    "User " + identity.getPrincipal().getName() + " is not a member of the team '" + folder.team.name + "'");
+            throw new ForbiddenException("User " + identity.getPrincipal().getName() + " is not a member of the team '" + folder.team.name + "'");
         }
     }
     
@@ -83,6 +83,18 @@ public class AuthorizationService {
         if (!isAdmin() && !isMemberOfTeam(teamId)) {
             throw new ForbiddenException("User " + identity.getPrincipal().getName() + " is not a member of team " + teamId);
         }
+    }
+
+    @Transactional
+    public void requireUploadModify(long uploadId) {
+        if (isAdmin()) {
+            return;
+        }
+        UploadEntity upload = UploadEntity.findById(uploadId);
+        if (upload == null) {
+            throw new NotFoundException("Upload not found: " + uploadId);
+        }
+        requireFolderModify(upload.folderId);
     }
 
     @Transactional

@@ -5,7 +5,9 @@ import io.hyperfoil.tools.jjq.value.JqValues;
 import io.hyperfoil.tools.h5m.api.Folder;
 import io.hyperfoil.tools.h5m.api.FolderSummary;
 import io.hyperfoil.tools.h5m.api.Processing;
+import io.hyperfoil.tools.h5m.api.UploadSource;
 import io.hyperfoil.tools.h5m.api.svc.FolderServiceInterface;
+import io.hyperfoil.tools.h5m.api.svc.UploadServiceInterface;
 import io.hyperfoil.tools.h5m.api.svc.ValueServiceInterface;
 import io.hyperfoil.tools.h5m.api.svc.ProcessingServiceInterface;
 import io.hyperfoil.tools.h5m.svc.AuthorizationService;
@@ -53,6 +55,9 @@ public class FolderResource {
 
     @Inject
     ProcessingServiceInterface processingService;
+
+    @Inject
+    UploadServiceInterface uploadService;
 
     @Inject
     AuthorizationService authorizationService;
@@ -128,7 +133,10 @@ public class FolderResource {
             throw new BadRequestException("Provide exactly one of 'file', 'raw', or 'url'");
         }
 
+        // Provenance is decided by the same branch that reads the payload
         byte[] bytes;
+        UploadSource source;
+        String sourceRef;
 
         try {
             if (url != null) {
@@ -145,20 +153,34 @@ public class FolderResource {
                 if (bytes.length > maxBodySize.asLongValue()) {
                     throw new BadRequestException("Content at '" + url + "' exceeds the maximum upload size");
                 }
+                source = UploadSource.URL;
+                sourceRef = url.toString();
             } else if (file != null) {
                 bytes = readAllBytes(file.uploadedFile());
+                source = UploadSource.FILE;
+                sourceRef = file.fileName();
             } else {
                 bytes = raw.getBytes(StandardCharsets.UTF_8);
+                source = UploadSource.RAW;
+                sourceRef = null;
             }
         } catch (IOException e) {
             throw new BadRequestException("Failed to read upload data: " + e.getMessage());
         }
 
         try {
-            return valueService.createRootValue(id, JqValues.parse(bytes));
+            return valueService.createRootValue(id, JqValues.parse(bytes), source, sourceRef, (long) bytes.length);
         } catch (Exception e) {
             throw new BadRequestException("Invalid JSON: " + e.getMessage());
         }
+    }
+
+    @GET
+    @Path("{id}/tag")
+    @PermitAll
+    @Operation(description = "Get the distinct tags in use by the uploads in a folder")
+    public List<String> getUploadTags(@PathParam("id") long id) {
+        return uploadService.distinctTags(id);
     }
 
     @GET
