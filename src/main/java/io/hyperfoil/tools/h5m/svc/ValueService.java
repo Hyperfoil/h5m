@@ -18,6 +18,7 @@ import io.hyperfoil.tools.h5m.entity.mapper.CycleAvoidingContext;
 import io.hyperfoil.tools.h5m.entity.node.*;
 import io.hyperfoil.tools.h5m.queue.KahnDagSort;
 import io.hyperfoil.tools.yaup.HashedLists;
+import io.quarkus.logging.Log;
 import jakarta.enterprise.context.ApplicationScoped;
 import io.hyperfoil.tools.h5m.event.ChangeEvent;
 import jakarta.enterprise.event.Observes;
@@ -40,7 +41,9 @@ import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.*;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.stream.Collectors;
@@ -201,9 +204,113 @@ public class ValueService implements ValueServiceInterface {
             }
             return result;
         }
+
+        HashedLists<JqValue, GroupRangeValue> sliceRange(JqValue minDomainValue, JqValue maxDomainValue) {
+            HashedLists<JqValue, GroupRangeValue> result = new HashedLists<>();
+            if (minDomainValue == null || maxDomainValue == null || minDomainValue.compareTo(maxDomainValue) > 0) {
+                return result;
+            }
+            synchronized (this) {
+                if (byDomain.isEmpty()) {
+                    return result;
+                }
+                for (Map.Entry<JqValue, List<GroupRangeValue>> entry :
+                        byDomain.subMap(minDomainValue, true, maxDomainValue, true).entrySet()) {
+                    JqValue dom = entry.getKey();
+                    for (GroupRangeValue grv : entry.getValue()) {
+                        result.put(dom, grv);
+                    }
+                }
+            }
+            return result;
+        }
     }
 
     private static final int NODE_HAS_VALUE_CACHE_MAX_ENTRIES = 16384;
+    private static final int DETECTION_GROUP_CACHE_MAX_ENTRIES = 1024;
+    private static final long SINGLE_FLIGHT_WAIT_SECONDS = 10L;
+
+    private record DetectionSeriesGroupKey(
+            long rangeNodeId, long domainNodeId, long fingerprintNodeId, long groupNodeId) {}
+
+    private static final class CachedDetectionGroup {
+        final ConcurrentHashMap<JqValue, CachedSeries> byFingerprint = new ConcurrentHashMap<>();
+
+        boolean addIfAbsent(JqValue fingerprint, JqValue domain, GroupRangeValue value) {
+            if (fingerprint == null || domain == null || value == null) {
+                return false;
+            }
+            return byFingerprint.computeIfAbsent(fingerprint, _ -> new CachedSeries())
+                    .addIfAbsent(domain, value);
+        }
+
+        HashedLists<JqValue, GroupRangeValue> sliceRange(JqValue fingerprint, JqValue minDomain, JqValue maxDomain) {
+            CachedSeries series = byFingerprint.get(fingerprint);
+            return series != null ? series.sliceRange(minDomain, maxDomain) : new HashedLists<>();
+        }
+    }
+
+    private static final class PendingSeriesLoad {
+        final CompletableFuture<CachedSeries> future = new CompletableFuture<>();
+        final List<Map.Entry<JqValue, GroupRangeValue>> bufferedAdditions = new ArrayList<>();
+        CachedSeries installedTarget;
+
+        void bufferOrApply(JqValue domain, GroupRangeValue value) {
+            synchronized (this) {
+                if (installedTarget != null) {
+                    installedTarget.addIfAbsent(domain, value);
+                } else {
+                    bufferedAdditions.add(Map.entry(domain, value));
+                }
+            }
+        }
+
+        int applyBufferedAndBind(CachedSeries target, boolean bindTarget) {
+            int added = 0;
+            synchronized (this) {
+                for (Map.Entry<JqValue, GroupRangeValue> e : bufferedAdditions) {
+                    if (target.addIfAbsent(e.getKey(), e.getValue())) {
+                        added++;
+                    }
+                }
+                bufferedAdditions.clear();
+                if (bindTarget) {
+                    installedTarget = target;
+                }
+            }
+            return added;
+        }
+    }
+
+    private record DetectionAddition(JqValue fingerprint, JqValue domain, GroupRangeValue value) {}
+
+    private static final class PendingDetectionGroupLoad {
+        final CompletableFuture<CachedDetectionGroup> future = new CompletableFuture<>();
+        final List<DetectionAddition> bufferedAdditions = new ArrayList<>();
+        CachedDetectionGroup installedTarget;
+
+        void bufferOrApply(JqValue fingerprint, JqValue domain, GroupRangeValue value) {
+            synchronized (this) {
+                if (installedTarget != null) {
+                    installedTarget.addIfAbsent(fingerprint, domain, value);
+                } else {
+                    bufferedAdditions.add(new DetectionAddition(fingerprint, domain, value));
+                }
+            }
+        }
+
+        void applyBufferedAndBind(CachedDetectionGroup target, boolean bindTarget) {
+            synchronized (this) {
+                for (DetectionAddition a : bufferedAdditions) {
+                    target.addIfAbsent(a.fingerprint(), a.domain(), a.value());
+                }
+                bufferedAdditions.clear();
+                if (bindTarget) {
+                    installedTarget = target;
+                }
+            }
+        }
+    }
 
     private record WorkExecutionScope(long startCommitCounter, UploadContext uploadCtx) {}
 
@@ -211,7 +318,16 @@ public class ValueService implements ValueServiceInterface {
     private final ConcurrentHashMap<Long, Boolean> nodeHasAnyValueCache = new ConcurrentHashMap<>();
     private final Map<Long, Set<SeriesKey>> seriesKeysByNodeId = new HashMap<>();
     private final LinkedHashSet<SeriesKey> seriesInsertionOrder = new LinkedHashSet<>();
-    private final Map<Long, Long> seriesNodeVersions = new HashMap<>();
+    private final Map<SeriesKey, PendingSeriesLoad> pendingSeriesLoads = new HashMap<>();
+    private final Map<Long, Set<SeriesKey>> pendingSeriesKeysByNodeId = new HashMap<>();
+    private final ConcurrentHashMap<DetectionSeriesGroupKey, CachedDetectionGroup> detectionGroupCache = new ConcurrentHashMap<>();
+    private final Map<Long, Set<DetectionSeriesGroupKey>> detectionGroupKeysByNodeId = new HashMap<>();
+    private final LinkedHashSet<DetectionSeriesGroupKey> detectionGroupInsertionOrder = new LinkedHashSet<>();
+    private final Map<DetectionSeriesGroupKey, PendingDetectionGroupLoad> pendingDetectionGroupLoads = new HashMap<>();
+    private final Map<Long, Set<DetectionSeriesGroupKey>> pendingDetectionGroupKeysByNodeId = new HashMap<>();
+    // Bumped ONLY on destructive mutations (delete/update/recalc/historical cross-upload),
+    // never on append-only upload commits (which buffer into Pending*Load instead).
+    private final Map<Long, Long> seriesNodeInvalidationVersions = new HashMap<>();
     private final Object seriesInstallLock = new Object();
     private final AtomicInteger activeSeriesLoads = new AtomicInteger(0);
     private final AtomicLong globalSeriesInvalidationEpoch = new AtomicLong(0);
@@ -239,12 +355,12 @@ public class ValueService implements ValueServiceInterface {
         return workExecutionScope.get() != null;
     }
 
-    private long nodeVersionLocked(long nodeId) {
-        return seriesNodeVersions.getOrDefault(nodeId, 0L);
+    private long nodeInvalidationVersionLocked(long nodeId) {
+        return seriesNodeInvalidationVersions.getOrDefault(nodeId, 0L);
     }
 
-    private void bumpNodeVersionLocked(long nodeId) {
-        seriesNodeVersions.merge(nodeId, 1L, Long::sum);
+    private void bumpNodeInvalidationVersionLocked(long nodeId) {
+        seriesNodeInvalidationVersions.merge(nodeId, 1L, Long::sum);
     }
 
     private void linkSeriesKeyLocked(long nodeId, SeriesKey key) {
@@ -261,6 +377,58 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
+    private void linkPendingSeriesKeyLocked(SeriesKey key) {
+        pendingSeriesKeysByNodeId.computeIfAbsent(key.rangeNodeId, _ -> new HashSet<>()).add(key);
+        pendingSeriesKeysByNodeId.computeIfAbsent(key.domainNodeId, _ -> new HashSet<>()).add(key);
+        pendingSeriesKeysByNodeId.computeIfAbsent(key.fingerprintNodeId, _ -> new HashSet<>()).add(key);
+        pendingSeriesKeysByNodeId.computeIfAbsent(key.groupNodeId, _ -> new HashSet<>()).add(key);
+    }
+
+    private void unlinkPendingSeriesKeyLocked(SeriesKey key) {
+        unlinkKeyFromMapLocked(pendingSeriesKeysByNodeId, key.rangeNodeId, key);
+        unlinkKeyFromMapLocked(pendingSeriesKeysByNodeId, key.domainNodeId, key);
+        unlinkKeyFromMapLocked(pendingSeriesKeysByNodeId, key.fingerprintNodeId, key);
+        unlinkKeyFromMapLocked(pendingSeriesKeysByNodeId, key.groupNodeId, key);
+    }
+
+    private void linkDetectionGroupKeyLocked(DetectionSeriesGroupKey key) {
+        detectionGroupKeysByNodeId.computeIfAbsent(key.rangeNodeId, _ -> new HashSet<>()).add(key);
+        detectionGroupKeysByNodeId.computeIfAbsent(key.domainNodeId, _ -> new HashSet<>()).add(key);
+        detectionGroupKeysByNodeId.computeIfAbsent(key.fingerprintNodeId, _ -> new HashSet<>()).add(key);
+        detectionGroupKeysByNodeId.computeIfAbsent(key.groupNodeId, _ -> new HashSet<>()).add(key);
+    }
+
+    private void unlinkDetectionGroupKeyLocked(DetectionSeriesGroupKey key) {
+        unlinkKeyFromMapLocked(detectionGroupKeysByNodeId, key.rangeNodeId, key);
+        unlinkKeyFromMapLocked(detectionGroupKeysByNodeId, key.domainNodeId, key);
+        unlinkKeyFromMapLocked(detectionGroupKeysByNodeId, key.fingerprintNodeId, key);
+        unlinkKeyFromMapLocked(detectionGroupKeysByNodeId, key.groupNodeId, key);
+    }
+
+    private void linkPendingDetectionGroupKeyLocked(DetectionSeriesGroupKey key) {
+        pendingDetectionGroupKeysByNodeId.computeIfAbsent(key.rangeNodeId, _ -> new HashSet<>()).add(key);
+        pendingDetectionGroupKeysByNodeId.computeIfAbsent(key.domainNodeId, _ -> new HashSet<>()).add(key);
+        pendingDetectionGroupKeysByNodeId.computeIfAbsent(key.fingerprintNodeId, _ -> new HashSet<>()).add(key);
+        pendingDetectionGroupKeysByNodeId.computeIfAbsent(key.groupNodeId, _ -> new HashSet<>()).add(key);
+    }
+
+    private void unlinkPendingDetectionGroupKeyLocked(DetectionSeriesGroupKey key) {
+        unlinkKeyFromMapLocked(pendingDetectionGroupKeysByNodeId, key.rangeNodeId, key);
+        unlinkKeyFromMapLocked(pendingDetectionGroupKeysByNodeId, key.domainNodeId, key);
+        unlinkKeyFromMapLocked(pendingDetectionGroupKeysByNodeId, key.fingerprintNodeId, key);
+        unlinkKeyFromMapLocked(pendingDetectionGroupKeysByNodeId, key.groupNodeId, key);
+    }
+
+    private static <K> void unlinkKeyFromMapLocked(Map<Long, Set<K>> map, long nodeId, K key) {
+        Set<K> keys = map.get(nodeId);
+        if (keys != null) {
+            keys.remove(key);
+            if (keys.isEmpty()) {
+                map.remove(nodeId);
+            }
+        }
+    }
+
     private void removeSeriesKeyLocked(SeriesKey key) {
         CachedSeries removed = seriesCache.remove(key);
         seriesInsertionOrder.remove(key);
@@ -271,6 +439,29 @@ public class ValueService implements ValueServiceInterface {
         unlinkSeriesKeyLocked(key.domainNodeId, key);
         unlinkSeriesKeyLocked(key.fingerprintNodeId, key);
         unlinkSeriesKeyLocked(key.groupNodeId, key);
+    }
+
+    private void removeDetectionGroupKeyLocked(DetectionSeriesGroupKey key) {
+        detectionGroupCache.remove(key);
+        detectionGroupInsertionOrder.remove(key);
+        unlinkDetectionGroupKeyLocked(key);
+    }
+
+    private void detachPendingForNodeLocked(long nodeId) {
+        Set<SeriesKey> pendingSeries = pendingSeriesKeysByNodeId.remove(nodeId);
+        if (pendingSeries != null) {
+            for (SeriesKey key : List.copyOf(pendingSeries)) {
+                pendingSeriesLoads.remove(key);
+                unlinkPendingSeriesKeyLocked(key);
+            }
+        }
+        Set<DetectionSeriesGroupKey> pendingGroups = pendingDetectionGroupKeysByNodeId.remove(nodeId);
+        if (pendingGroups != null) {
+            for (DetectionSeriesGroupKey key : List.copyOf(pendingGroups)) {
+                pendingDetectionGroupLoads.remove(key);
+                unlinkPendingDetectionGroupKeyLocked(key);
+            }
+        }
     }
 
     private void evictSeriesIfOverLimitLocked(SeriesKey protectKey) {
@@ -289,6 +480,21 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
+    private void evictDetectionGroupsIfOverLimitLocked(DetectionSeriesGroupKey protectKey) {
+        while (detectionGroupCache.size() > DETECTION_GROUP_CACHE_MAX_ENTRIES
+                && !detectionGroupInsertionOrder.isEmpty()) {
+            Iterator<DetectionSeriesGroupKey> it = detectionGroupInsertionOrder.iterator();
+            DetectionSeriesGroupKey candidate = it.next();
+            if (candidate.equals(protectKey)) {
+                if (!it.hasNext()) {
+                    break;
+                }
+                candidate = it.next();
+            }
+            removeDetectionGroupKeyLocked(candidate);
+        }
+    }
+
     public void clearSeriesCache() {
         globalSeriesCommitCounter.incrementAndGet();
         synchronized (seriesInstallLock) {
@@ -297,7 +503,14 @@ public class ValueService implements ValueServiceInterface {
             nodeHasAnyValueCache.clear();
             seriesKeysByNodeId.clear();
             seriesInsertionOrder.clear();
-            seriesNodeVersions.clear();
+            pendingSeriesLoads.clear();
+            pendingSeriesKeysByNodeId.clear();
+            detectionGroupCache.clear();
+            detectionGroupKeysByNodeId.clear();
+            detectionGroupInsertionOrder.clear();
+            pendingDetectionGroupLoads.clear();
+            pendingDetectionGroupKeysByNodeId.clear();
+            seriesNodeInvalidationVersions.clear();
             totalCachedSeriesPoints = 0;
         }
     }
@@ -305,14 +518,21 @@ public class ValueService implements ValueServiceInterface {
     public void invalidateSeriesForNode(long nodeId) {
         globalSeriesCommitCounter.incrementAndGet();
         synchronized (seriesInstallLock) {
-            bumpNodeVersionLocked(nodeId);
+            bumpNodeInvalidationVersionLocked(nodeId);
             nodeHasAnyValueCache.remove(nodeId);
             Set<SeriesKey> keys = seriesKeysByNodeId.remove(nodeId);
             if (keys != null) {
-                for (SeriesKey key : keys) {
+                for (SeriesKey key : List.copyOf(keys)) {
                     removeSeriesKeyLocked(key);
                 }
             }
+            Set<DetectionSeriesGroupKey> groupKeys = detectionGroupKeysByNodeId.remove(nodeId);
+            if (groupKeys != null) {
+                for (DetectionSeriesGroupKey key : List.copyOf(groupKeys)) {
+                    removeDetectionGroupKeyLocked(key);
+                }
+            }
+            detachPendingForNodeLocked(nodeId);
         }
     }
 
@@ -324,14 +544,21 @@ public class ValueService implements ValueServiceInterface {
         synchronized (seriesInstallLock) {
             for (Long nodeId : nodeIds) {
                 if (nodeId == null) continue;
-                bumpNodeVersionLocked(nodeId);
+                bumpNodeInvalidationVersionLocked(nodeId);
                 nodeHasAnyValueCache.remove(nodeId);
                 Set<SeriesKey> keys = seriesKeysByNodeId.remove(nodeId);
                 if (keys != null) {
-                    for (SeriesKey key : keys) {
+                    for (SeriesKey key : List.copyOf(keys)) {
                         removeSeriesKeyLocked(key);
                     }
                 }
+                Set<DetectionSeriesGroupKey> groupKeys = detectionGroupKeysByNodeId.remove(nodeId);
+                if (groupKeys != null) {
+                    for (DetectionSeriesGroupKey key : List.copyOf(groupKeys)) {
+                        removeDetectionGroupKeyLocked(key);
+                    }
+                }
+                detachPendingForNodeLocked(nodeId);
             }
         }
     }
@@ -368,14 +595,12 @@ public class ValueService implements ValueServiceInterface {
 
                     @Override
                     public void afterCompletion(int status) {
-                        if (status == Status.STATUS_COMMITTED) {
-                            if (clearAll) {
-                                clearSeriesCache();
-                            } else if (singleNodeId != null) {
-                                invalidateSeriesForNode(singleNodeId);
-                            } else if (multipleNodeIds != null) {
-                                invalidateSeriesForNodes(multipleNodeIds);
-                            }
+                        if (clearAll) {
+                            clearSeriesCache();
+                        } else if (singleNodeId != null) {
+                            invalidateSeriesForNode(singleNodeId);
+                        } else if (multipleNodeIds != null) {
+                            invalidateSeriesForNodes(multipleNodeIds);
                         }
                     }
                 });
@@ -441,9 +666,278 @@ public class ValueService implements ValueServiceInterface {
         return groups != null ? groups : List.of();
     }
 
+    private List<Map.Entry<SeriesKey, PendingSeriesLoad>> collectAffectedPendingSeriesLocked(
+            long nodeId, List<Map.Entry<SeriesKey, PendingSeriesLoad>> acc, Set<SeriesKey> seenKeys) {
+        Set<SeriesKey> keys = pendingSeriesKeysByNodeId.get(nodeId);
+        if (keys == null || keys.isEmpty()) {
+            return acc;
+        }
+        for (SeriesKey key : keys) {
+            if (seenKeys != null && !seenKeys.add(key)) {
+                continue;
+            }
+            PendingSeriesLoad pending = pendingSeriesLoads.get(key);
+            if (pending != null) {
+                if (acc == null) {
+                    acc = new ArrayList<>(keys.size());
+                }
+                acc.add(Map.entry(key, pending));
+            }
+        }
+        return acc;
+    }
+
+    private List<Map.Entry<DetectionSeriesGroupKey, CachedDetectionGroup>> collectAffectedDetectionGroupsLocked(
+            long nodeId, List<Map.Entry<DetectionSeriesGroupKey, CachedDetectionGroup>> acc,
+            Set<DetectionSeriesGroupKey> seenKeys) {
+        Set<DetectionSeriesGroupKey> keys = detectionGroupKeysByNodeId.get(nodeId);
+        if (keys == null || keys.isEmpty()) {
+            return acc;
+        }
+        for (DetectionSeriesGroupKey key : keys) {
+            if (seenKeys != null && !seenKeys.add(key)) {
+                continue;
+            }
+            CachedDetectionGroup group = detectionGroupCache.get(key);
+            if (group != null) {
+                if (acc == null) {
+                    acc = new ArrayList<>(keys.size());
+                }
+                acc.add(Map.entry(key, group));
+            }
+        }
+        return acc;
+    }
+
+    private List<Map.Entry<DetectionSeriesGroupKey, PendingDetectionGroupLoad>> collectAffectedPendingDetectionGroupsLocked(
+            long nodeId, List<Map.Entry<DetectionSeriesGroupKey, PendingDetectionGroupLoad>> acc,
+            Set<DetectionSeriesGroupKey> seenKeys) {
+        Set<DetectionSeriesGroupKey> keys = pendingDetectionGroupKeysByNodeId.get(nodeId);
+        if (keys == null || keys.isEmpty()) {
+            return acc;
+        }
+        for (DetectionSeriesGroupKey key : keys) {
+            if (seenKeys != null && !seenKeys.add(key)) {
+                continue;
+            }
+            PendingDetectionGroupLoad pending = pendingDetectionGroupLoads.get(key);
+            if (pending != null) {
+                if (acc == null) {
+                    acc = new ArrayList<>(keys.size());
+                }
+                acc.add(Map.entry(key, pending));
+            }
+        }
+        return acc;
+    }
+
+    private record SiblingParentValue(InFlightValue value, UploadContext ownerCtx, long parentId) {}
+
+    private record GroupFpDomain(List<InFlightValue> fpVals, List<InFlightValue> domainVals) {}
+
+    private static GroupFpDomain collectGroupFpAndDomain(
+            UploadContext ctx, InFlightValue groupVal, long fpNodeId, long domainNodeId) {
+        List<InFlightValue> fpVals = null;
+        if (fpNodeId == groupVal.nodeId && groupVal.data != null) {
+            fpVals = List.of(groupVal);
+        }
+        List<InFlightValue> domainVals = null;
+        if (domainNodeId == groupVal.nodeId && groupVal.data != null) {
+            domainVals = List.of(groupVal);
+        }
+        boolean needFpWalk = fpNodeId != groupVal.nodeId;
+        boolean needDomWalk = domainNodeId != groupVal.nodeId;
+        if (needFpWalk || needDomWalk) {
+            List<Long> rootChildren = ctx.childrenByParentId.get(groupVal.id);
+            if (rootChildren != null && !rootChildren.isEmpty()) {
+                ArrayDeque<Long> queue = new ArrayDeque<>(rootChildren.size());
+                Set<Long> visited = new HashSet<>();
+                for (Long cid : rootChildren) {
+                    if (visited.add(cid)) {
+                        queue.add(cid);
+                    }
+                }
+                while (!queue.isEmpty()) {
+                    long vid = queue.poll();
+                    InFlightValue iv = ctx.byValueId.get(vid);
+                    if (iv == null) continue;
+                    if (needFpWalk && iv.nodeId == fpNodeId && iv.data != null) {
+                        if (fpVals == null) {
+                            fpVals = new ArrayList<>(2);
+                        }
+                        fpVals.add(iv);
+                    }
+                    if (needDomWalk && iv.nodeId == domainNodeId && iv.data != null) {
+                        if (domainVals == null) {
+                            domainVals = new ArrayList<>(2);
+                        }
+                        domainVals.add(iv);
+                    }
+                    List<Long> children = ctx.childrenByParentId.get(vid);
+                    if (children != null) {
+                        for (Long cid : children) {
+                            if (visited.add(cid)) {
+                                queue.add(cid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return new GroupFpDomain(
+                fpVals != null ? fpVals : List.of(),
+                domainVals != null ? domainVals : List.of());
+    }
+
+    private int applySeriesFromUploadContext(
+            UploadContext ctx, SeriesKey key, CachedSeries series, PendingSeriesLoad pending,
+            List<SiblingParentValue> siblingValues) {
+        int added = 0;
+        if (ctx.hasValuesForNode(key.groupNodeId)
+                && ctx.hasValuesForNode(key.rangeNodeId)
+                && ctx.hasValuesForNode(key.domainNodeId)
+                && ctx.hasValuesForNode(key.fingerprintNodeId)) {
+            List<InFlightValue> rangeVals = ctx.getValuesForNode(key.rangeNodeId);
+            Map<Long, List<InFlightValue>> rangesByGroupId = new HashMap<>(Math.max(4, rangeVals.size() * 2));
+            for (InFlightValue rv : rangeVals) {
+                for (InFlightValue groupVal : findGroupAncestors(ctx, rv, key.groupNodeId)) {
+                    rangesByGroupId.computeIfAbsent(groupVal.id, _ -> new ArrayList<>(1)).add(rv);
+                }
+            }
+            for (Map.Entry<Long, List<InFlightValue>> grpEntry : rangesByGroupId.entrySet()) {
+                InFlightValue groupVal = ctx.byValueId.get(grpEntry.getKey());
+                if (groupVal == null) continue;
+                GroupFpDomain gfd = collectGroupFpAndDomain(ctx, groupVal, key.fingerprintNodeId, key.domainNodeId);
+                boolean fpMatched = false;
+                for (InFlightValue fv : gfd.fpVals()) {
+                    if (Objects.equals(fv.data, key.fingerprintValue)) {
+                        fpMatched = true;
+                        break;
+                    }
+                }
+                if (!fpMatched || gfd.domainVals().isEmpty()) {
+                    continue;
+                }
+                for (InFlightValue dv : gfd.domainVals()) {
+                    for (InFlightValue rv : grpEntry.getValue()) {
+                        JqValue rangeData = rv.data != null ? rv.data : JqNull.NULL;
+                        GroupRangeValue grv = new GroupRangeValue(groupVal.id, dv.id, rv.id, rangeData);
+                        if (series != null) {
+                            if (series.addIfAbsent(dv.data, grv)) {
+                                added++;
+                            }
+                        } else if (pending != null) {
+                            pending.bufferOrApply(dv.data, grv);
+                        }
+                    }
+                }
+            }
+        }
+        if (siblingValues != null) {
+            for (SiblingParentValue sv : siblingValues) {
+                if (sv.value().nodeId != key.rangeNodeId) continue;
+                InFlightValue parentIv = sv.ownerCtx().byValueId.get(sv.parentId());
+                if (parentIv == null) continue;
+                List<InFlightValue> groups = parentIv.nodeId == key.groupNodeId
+                        ? List.of(parentIv)
+                        : findGroupAncestors(sv.ownerCtx(), parentIv, key.groupNodeId);
+                for (InFlightValue groupVal : groups) {
+                    GroupFpDomain gfd = collectGroupFpAndDomain(
+                            sv.ownerCtx(), groupVal, key.fingerprintNodeId, key.domainNodeId);
+                    boolean fpMatched = false;
+                    for (InFlightValue fv : gfd.fpVals()) {
+                        if (Objects.equals(fv.data, key.fingerprintValue)) {
+                            fpMatched = true;
+                            break;
+                        }
+                    }
+                    if (!fpMatched || gfd.domainVals().isEmpty()) continue;
+                    JqValue rangeData = sv.value().data != null ? sv.value().data : JqNull.NULL;
+                    for (InFlightValue dv : gfd.domainVals()) {
+                        GroupRangeValue grv = new GroupRangeValue(groupVal.id, dv.id, sv.value().id, rangeData);
+                        if (series != null) {
+                            if (series.addIfAbsent(dv.data, grv)) {
+                                added++;
+                            }
+                        } else if (pending != null) {
+                            pending.bufferOrApply(dv.data, grv);
+                        }
+                    }
+                }
+            }
+        }
+        return added;
+    }
+
+    private void applyDetectionGroupFromUploadContext(
+            UploadContext ctx, DetectionSeriesGroupKey key,
+            CachedDetectionGroup group, PendingDetectionGroupLoad pending,
+            List<SiblingParentValue> siblingValues) {
+        if (ctx.hasValuesForNode(key.groupNodeId)
+                && ctx.hasValuesForNode(key.rangeNodeId)
+                && ctx.hasValuesForNode(key.domainNodeId)
+                && ctx.hasValuesForNode(key.fingerprintNodeId)) {
+            List<InFlightValue> rangeVals = ctx.getValuesForNode(key.rangeNodeId);
+            Map<Long, List<InFlightValue>> rangesByGroupId = new HashMap<>(Math.max(4, rangeVals.size() * 2));
+            for (InFlightValue rv : rangeVals) {
+                for (InFlightValue groupVal : findGroupAncestors(ctx, rv, key.groupNodeId)) {
+                    rangesByGroupId.computeIfAbsent(groupVal.id, _ -> new ArrayList<>(1)).add(rv);
+                }
+            }
+            for (Map.Entry<Long, List<InFlightValue>> grpEntry : rangesByGroupId.entrySet()) {
+                InFlightValue groupVal = ctx.byValueId.get(grpEntry.getKey());
+                if (groupVal == null) continue;
+                GroupFpDomain gfd = collectGroupFpAndDomain(ctx, groupVal, key.fingerprintNodeId, key.domainNodeId);
+                if (gfd.fpVals().isEmpty() || gfd.domainVals().isEmpty()) {
+                    continue;
+                }
+                for (InFlightValue fv : gfd.fpVals()) {
+                    for (InFlightValue dv : gfd.domainVals()) {
+                        for (InFlightValue rv : grpEntry.getValue()) {
+                            JqValue rangeData = rv.data != null ? rv.data : JqNull.NULL;
+                            GroupRangeValue grv = new GroupRangeValue(groupVal.id, dv.id, rv.id, rangeData);
+                            if (group != null) {
+                                group.addIfAbsent(fv.data, dv.data, grv);
+                            } else if (pending != null) {
+                                pending.bufferOrApply(fv.data, dv.data, grv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (siblingValues != null) {
+            for (SiblingParentValue sv : siblingValues) {
+                if (sv.value().nodeId != key.rangeNodeId) continue;
+                InFlightValue parentIv = sv.ownerCtx().byValueId.get(sv.parentId());
+                if (parentIv == null) continue;
+                List<InFlightValue> groups = parentIv.nodeId == key.groupNodeId
+                        ? List.of(parentIv)
+                        : findGroupAncestors(sv.ownerCtx(), parentIv, key.groupNodeId);
+                for (InFlightValue groupVal : groups) {
+                    GroupFpDomain gfd = collectGroupFpAndDomain(
+                            sv.ownerCtx(), groupVal, key.fingerprintNodeId, key.domainNodeId);
+                    if (gfd.fpVals().isEmpty() || gfd.domainVals().isEmpty()) continue;
+                    JqValue rangeData = sv.value().data != null ? sv.value().data : JqNull.NULL;
+                    for (InFlightValue fv : gfd.fpVals()) {
+                        for (InFlightValue dv : gfd.domainVals()) {
+                            GroupRangeValue grv = new GroupRangeValue(groupVal.id, dv.id, sv.value().id, rangeData);
+                            if (group != null) {
+                                group.addIfAbsent(fv.data, dv.data, grv);
+                            } else if (pending != null) {
+                                pending.bufferOrApply(fv.data, dv.data, grv);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /**
-     * Incrementally updates cached RD series strictly AFTER a Work transaction commits
-     * and {@link #recordInFlightValues(UploadContext, List)} has updated {@code ctx}.
+     * Incrementally updates cached RD series and in-flight series loads strictly AFTER
+     * a Work transaction commits and {@link #recordInFlightValues(UploadContext, List)}
+     * has updated {@code ctx}.
      */
     public void onUploadValuesCommitted(UploadContext ctx, List<InFlightValue> newValues) {
         if (ctx == null || ctx.invalidated || newValues == null || newValues.isEmpty()) {
@@ -462,119 +956,106 @@ public class ValueService implements ValueServiceInterface {
                 extraNodeIds.add(nid);
             }
         }
-        if (seriesCache.isEmpty() && activeSeriesLoads.get() == 0 && nodeHasAnyValueCache.isEmpty()) {
+        if (seriesCache.isEmpty() && detectionGroupCache.isEmpty()
+                && activeSeriesLoads.get() == 0 && nodeHasAnyValueCache.isEmpty()) {
             return;
         }
-        List<Map.Entry<SeriesKey, CachedSeries>> affected = null;
+        // Check cross-upload parents (e.g., an RD detection attached to another upload's
+        // groupValue). If the parent belongs to a sibling in-flight upload (common with
+        // batch > 1), resolve and write through from that UploadContext; only invalidate
+        // if the parent belongs to an already-completed historical upload.
+        Set<Long> historicalCrossUploadNodeIds = null;
+        List<SiblingParentValue> siblingValues = null;
+        for (int i = 0, size = newValues.size(); i < size; i++) {
+            InFlightValue iv = newValues.get(i);
+            if (iv.sourceIds != null) {
+                for (long pid : iv.sourceIds) {
+                    if (!ctx.byValueId.containsKey(pid)) {
+                        UploadContext ownerCtx = uploadByValueId.get(pid);
+                        if (ownerCtx != null && !ownerCtx.invalidated && ownerCtx.byValueId.containsKey(pid)) {
+                            if (siblingValues == null) {
+                                siblingValues = new ArrayList<>(2);
+                            }
+                            siblingValues.add(new SiblingParentValue(iv, ownerCtx, pid));
+                        } else {
+                            if (historicalCrossUploadNodeIds == null) {
+                                historicalCrossUploadNodeIds = new HashSet<>(2);
+                            }
+                            historicalCrossUploadNodeIds.add(iv.nodeId);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (historicalCrossUploadNodeIds != null) {
+            invalidateSeriesForNodes(historicalCrossUploadNodeIds);
+        }
+        List<Map.Entry<SeriesKey, CachedSeries>> affectedSeries = null;
+        List<Map.Entry<SeriesKey, PendingSeriesLoad>> affectedPendingSeries = null;
+        List<Map.Entry<DetectionSeriesGroupKey, CachedDetectionGroup>> affectedGroups = null;
+        List<Map.Entry<DetectionSeriesGroupKey, PendingDetectionGroupLoad>> affectedPendingGroups = null;
         synchronized (seriesInstallLock) {
             if (extraNodeIds == null) {
-                bumpNodeVersionLocked(firstNodeId);
                 if (nodeHasAnyValueCache.size() < NODE_HAS_VALUE_CACHE_MAX_ENTRIES
                         || nodeHasAnyValueCache.containsKey(firstNodeId)) {
                     nodeHasAnyValueCache.put(firstNodeId, Boolean.TRUE);
                 }
-                affected = collectAffectedSeriesLocked(firstNodeId, null, null);
+                affectedSeries = collectAffectedSeriesLocked(firstNodeId, null, null);
+                affectedPendingSeries = collectAffectedPendingSeriesLocked(firstNodeId, null, null);
+                affectedGroups = collectAffectedDetectionGroupsLocked(firstNodeId, null, null);
+                affectedPendingGroups = collectAffectedPendingDetectionGroupsLocked(firstNodeId, null, null);
             } else {
-                Set<SeriesKey> seenKeys = new HashSet<>();
+                Set<SeriesKey> seenSeries = new HashSet<>();
+                Set<SeriesKey> seenPendingSeries = new HashSet<>();
+                Set<DetectionSeriesGroupKey> seenGroups = new HashSet<>();
+                Set<DetectionSeriesGroupKey> seenPendingGroups = new HashSet<>();
                 for (Long nid : extraNodeIds) {
-                    bumpNodeVersionLocked(nid);
                     if (nodeHasAnyValueCache.size() < NODE_HAS_VALUE_CACHE_MAX_ENTRIES
                             || nodeHasAnyValueCache.containsKey(nid)) {
                         nodeHasAnyValueCache.put(nid, Boolean.TRUE);
                     }
-                    affected = collectAffectedSeriesLocked(nid, affected, seenKeys);
+                    affectedSeries = collectAffectedSeriesLocked(nid, affectedSeries, seenSeries);
+                    affectedPendingSeries = collectAffectedPendingSeriesLocked(nid, affectedPendingSeries, seenPendingSeries);
+                    affectedGroups = collectAffectedDetectionGroupsLocked(nid, affectedGroups, seenGroups);
+                    affectedPendingGroups = collectAffectedPendingDetectionGroupsLocked(nid, affectedPendingGroups, seenPendingGroups);
                 }
             }
         }
-        if (affected == null || affected.isEmpty()) {
+        if (affectedSeries == null && affectedPendingSeries == null
+                && affectedGroups == null && affectedPendingGroups == null) {
             return;
         }
 
         List<Map.Entry<SeriesKey, Integer>> addedPerSeries = null;
-        for (Map.Entry<SeriesKey, CachedSeries> entry : affected) {
-            SeriesKey key = entry.getKey();
-            CachedSeries series = entry.getValue();
-            if (!ctx.hasValuesForNode(key.groupNodeId)
-                    || !ctx.hasValuesForNode(key.rangeNodeId)
-                    || !ctx.hasValuesForNode(key.domainNodeId)
-                    || !ctx.hasValuesForNode(key.fingerprintNodeId)) {
-                continue;
-            }
-            List<InFlightValue> rangeVals = ctx.getValuesForNode(key.rangeNodeId);
-            Map<Long, List<InFlightValue>> rangesByGroupId = new HashMap<>(Math.max(4, rangeVals.size() * 2));
-            for (InFlightValue rv : rangeVals) {
-                for (InFlightValue groupVal : findGroupAncestors(ctx, rv, key.groupNodeId)) {
-                    rangesByGroupId.computeIfAbsent(groupVal.id, _ -> new ArrayList<>(1)).add(rv);
-                }
-            }
-            if (rangesByGroupId.isEmpty()) {
-                continue;
-            }
-            int added = 0;
-            for (Map.Entry<Long, List<InFlightValue>> grpEntry : rangesByGroupId.entrySet()) {
-                InFlightValue groupVal = ctx.byValueId.get(grpEntry.getKey());
-                if (groupVal == null) continue;
-                boolean fpMatched = (key.fingerprintNodeId == key.groupNodeId)
-                        && Objects.equals(groupVal.data, key.fingerprintValue);
-                List<InFlightValue> domainVals = null;
-                if (key.domainNodeId == key.groupNodeId && groupVal.data != null) {
-                    domainVals = List.of(groupVal);
-                }
-                boolean needFpWalk = !fpMatched && key.fingerprintNodeId != key.groupNodeId;
-                boolean needDomWalk = key.domainNodeId != key.groupNodeId;
-                if (needFpWalk || needDomWalk) {
-                    List<Long> rootChildren = ctx.childrenByParentId.get(groupVal.id);
-                    if (rootChildren != null && !rootChildren.isEmpty()) {
-                        ArrayDeque<Long> queue = new ArrayDeque<>(rootChildren.size());
-                        Set<Long> visited = new HashSet<>();
-                        for (Long cid : rootChildren) {
-                            if (visited.add(cid)) {
-                                queue.add(cid);
-                            }
-                        }
-                        while (!queue.isEmpty()) {
-                            long vid = queue.poll();
-                            InFlightValue iv = ctx.byValueId.get(vid);
-                            if (iv == null) continue;
-                            if (needFpWalk && !fpMatched && iv.nodeId == key.fingerprintNodeId
-                                    && Objects.equals(iv.data, key.fingerprintValue)) {
-                                fpMatched = true;
-                            }
-                            if (needDomWalk && iv.nodeId == key.domainNodeId && iv.data != null) {
-                                if (domainVals == null) {
-                                    domainVals = new ArrayList<>(2);
-                                }
-                                domainVals.add(iv);
-                            }
-                            List<Long> children = ctx.childrenByParentId.get(vid);
-                            if (children != null) {
-                                for (Long cid : children) {
-                                    if (visited.add(cid)) {
-                                        queue.add(cid);
-                                    }
-                                }
-                            }
-                        }
+        if (affectedSeries != null) {
+            for (Map.Entry<SeriesKey, CachedSeries> entry : affectedSeries) {
+                int added = applySeriesFromUploadContext(
+                        ctx, entry.getKey(), entry.getValue(), null, siblingValues);
+                if (added > 0) {
+                    if (addedPerSeries == null) {
+                        addedPerSeries = new ArrayList<>(2);
                     }
-                }
-                if (!fpMatched || domainVals == null || domainVals.isEmpty()) {
-                    continue;
-                }
-                List<InFlightValue> groupRangeVals = grpEntry.getValue();
-                for (InFlightValue dv : domainVals) {
-                    for (InFlightValue rv : groupRangeVals) {
-                        JqValue rangeData = rv.data != null ? rv.data : JqNull.NULL;
-                        if (series.addIfAbsent(dv.data, new GroupRangeValue(groupVal.id, dv.id, rv.id, rangeData))) {
-                            added++;
-                        }
-                    }
+                    addedPerSeries.add(Map.entry(entry.getKey(), added));
                 }
             }
-            if (added > 0) {
-                if (addedPerSeries == null) {
-                    addedPerSeries = new ArrayList<>(2);
-                }
-                addedPerSeries.add(Map.entry(key, added));
+        }
+        if (affectedPendingSeries != null) {
+            for (Map.Entry<SeriesKey, PendingSeriesLoad> entry : affectedPendingSeries) {
+                applySeriesFromUploadContext(
+                        ctx, entry.getKey(), null, entry.getValue(), siblingValues);
+            }
+        }
+        if (affectedGroups != null) {
+            for (Map.Entry<DetectionSeriesGroupKey, CachedDetectionGroup> entry : affectedGroups) {
+                applyDetectionGroupFromUploadContext(
+                        ctx, entry.getKey(), entry.getValue(), null, siblingValues);
+            }
+        }
+        if (affectedPendingGroups != null) {
+            for (Map.Entry<DetectionSeriesGroupKey, PendingDetectionGroupLoad> entry : affectedPendingGroups) {
+                applyDetectionGroupFromUploadContext(
+                        ctx, entry.getKey(), null, entry.getValue(), siblingValues);
             }
         }
 
@@ -693,7 +1174,9 @@ public class ValueService implements ValueServiceInterface {
             }
             Set<Long> computed = computeAllowedUncached(rootNodeId, targets);
             Set<Long> frozen = computed != null ? Collections.unmodifiableSet(computed) : null;
-            allowedNodeCache.put(key, frozen != null ? Optional.of(frozen) : Optional.empty());
+            if (allowedNodeCache.size() < 4096) {
+                allowedNodeCache.put(key, frozen != null ? Optional.of(frozen) : Optional.empty());
+            }
             return frozen;
         }
 
@@ -1165,7 +1648,93 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
+    private static final int FOLDER_UPLOAD_CACHE_MAX = 1024;
+
+    private record TopLevelWorkTemplate(
+            NodeEntity activeNodeStub,
+            List<NodeEntity> sourceNodeStubs,
+            Set<Long> ancestorNodeIds) {}
+
+    private record FolderUploadMetadata(
+            long folderId,
+            String folderName,
+            long groupId,
+            long rootNodeId,
+            List<TopLevelWorkTemplate> topLevelWorks,
+            Set<Long> ephemeralNodeIds,
+            Set<Long> evictableNodeIds,
+            UploadNodeGraph nodeGraph) {
+
+        List<Work> createWorks(long rootValueId) {
+            if (topLevelWorks.isEmpty()) {
+                return List.of();
+            }
+            List<Long> rootIds = List.of(rootValueId);
+            List<Work> works = new ArrayList<>(topLevelWorks.size());
+            for (int i = 0, size = topLevelWorks.size(); i < size; i++) {
+                TopLevelWorkTemplate tpl = topLevelWorks.get(i);
+                Work w = new Work(tpl.activeNodeStub(), tpl.sourceNodeStubs(), rootIds);
+                w.setPrecomputedAncestors(tpl.ancestorNodeIds());
+                works.add(w);
+            }
+            return works;
+        }
+    }
+
+    private final ConcurrentHashMap<Long, FolderUploadMetadata> folderUploadCache = new ConcurrentHashMap<>();
+    private final AtomicLong folderUploadCacheEpoch = new AtomicLong(0);
+    private final Object folderUploadCacheLock = new Object();
+
+    private void clearFolderUploadCacheNow() {
+        synchronized (folderUploadCacheLock) {
+            folderUploadCache.clear();
+            folderUploadCacheEpoch.incrementAndGet();
+        }
+    }
+
+    private void removeFolderUploadCacheNow(long folderId) {
+        synchronized (folderUploadCacheLock) {
+            folderUploadCache.remove(folderId);
+            folderUploadCacheEpoch.incrementAndGet();
+        }
+    }
+
+    private void registerPostCommitFolderMetadataInvalidation(Long folderId) {
+        try {
+            if (tm != null && tm.getStatus() == Status.STATUS_ACTIVE) {
+                tm.getTransaction().registerSynchronization(new Synchronization() {
+                    @Override
+                    public void beforeCompletion() {}
+
+                    @Override
+                    public void afterCompletion(int status) {
+                        if (status == Status.STATUS_COMMITTED) {
+                            if (folderId == null) {
+                                clearFolderUploadCacheNow();
+                            } else {
+                                removeFolderUploadCacheNow(folderId);
+                            }
+                        }
+                    }
+                });
+            }
+        } catch (Exception e) {
+            Log.debugf(e, "Failed to register post-commit folder metadata cache invalidation");
+        }
+    }
+
+    public void invalidateFolderUploadMetadata(long folderId) {
+        removeFolderUploadCacheNow(folderId);
+        registerPostCommitFolderMetadataInvalidation(folderId);
+    }
+
+    public boolean isFolderUploadMetadataCached(long folderId) {
+        return folderUploadCache.containsKey(folderId);
+    }
+
     public void invalidateInFlightNodeGraphs() {
+        clearFolderUploadCacheNow();
+        registerPostCommitFolderMetadataInvalidation(null);
         for (UploadContext ctx : inFlightUploads.values()) {
             ctx.nodeGraph = null;
             ctx.ephemeralFlagsStale = true;
@@ -1187,11 +1756,12 @@ public class ValueService implements ValueServiceInterface {
         inFlightUploads.clear();
         uploadByValueId.clear();
         inFlightEphemeralData.clear();
+        clearFolderUploadCacheNow();
     }
 
     private record RootCreation(long rootValueId, long rootNodeId, long folderId, String folderName,
                                 List<Work> works, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
-                                UploadNodeGraph nodeGraph) {}
+                                UploadNodeGraph nodeGraph, FolderUploadMetadata cacheableMetadata) {}
 
     @SuppressWarnings("unchecked")
     private List<Object[]> queryUploadNodeFlags(long groupId) {
@@ -1232,6 +1802,56 @@ public class ValueService implements ValueServiceInterface {
 
     @Override
     public long createRootValue(long folderId, JqValue data) {
+        long lookupEpoch = folderUploadCacheEpoch.get();
+        FolderUploadMetadata cached = folderUploadCache.get(folderId);
+        if (cached != null) {
+            long rootValueId;
+            try {
+                rootValueId = workService.callInNewTransaction(() -> {
+                    FolderEntity folderRef = em.getReference(FolderEntity.class, folderId);
+                    NodeEntity rootRef = em.getReference(NodeEntity.class, cached.rootNodeId());
+                    ValueEntity newValue = new ValueEntity(folderRef, rootRef, data);
+                    em.persist(newValue);
+
+                    ProcessingEntity tracking = new ProcessingEntity(folderId, null, newValue.id);
+                    if (cached.topLevelWorks().isEmpty()) {
+                        tracking.completed = true;
+                    }
+                    tracking.persist();
+                    return newValue.id;
+                });
+            } catch (RuntimeException e) {
+                synchronized (folderUploadCacheLock) {
+                    if (folderUploadCache.remove(folderId, cached)) {
+                        folderUploadCacheEpoch.incrementAndGet();
+                    }
+                }
+                throw e;
+            }
+            if (!cached.topLevelWorks().isEmpty()) {
+                boolean graphFresh = folderUploadCacheEpoch.get() == lookupEpoch;
+                UploadContext ctx = new UploadContext(
+                        rootValueId, cached.rootNodeId(), cached.folderId(), cached.folderName(),
+                        data, cached.ephemeralNodeIds(), cached.evictableNodeIds(),
+                        graphFresh ? cached.nodeGraph() : null);
+                if (!graphFresh) {
+                    ctx.ephemeralFlagsStale = true;
+                }
+                inFlightUploads.put(rootValueId, ctx);
+                uploadByValueId.put(rootValueId, ctx);
+                InFlightValue rootVal = ctx.byValueId.get(rootValueId);
+                if (rootVal != null) {
+                    onUploadValuesCommitted(ctx, List.of(rootVal));
+                }
+                processingService.createForIngestion(cached.rootNodeId(), rootValueId, cached.folderName());
+                workService.enqueuePrecomputed(cached.createWorks(rootValueId));
+            } else {
+                invalidateSeriesForNode(cached.rootNodeId());
+            }
+            return rootValueId;
+        }
+
+        long missEpoch = folderUploadCacheEpoch.get();
         RootCreation created = workService.callInNewTransaction(() -> {
             FolderEntity folder = em.createQuery(
                     "SELECT f FROM folder f JOIN FETCH f.group g LEFT JOIN FETCH g.sources LEFT JOIN FETCH g.root WHERE f.id = :id",
@@ -1242,29 +1862,49 @@ public class ValueService implements ValueServiceInterface {
             ProcessingEntity tracking = new ProcessingEntity(folder.id, null, newValue.id);
             tracking.persist();
 
-            List<Work> works = folder.group.getTopLevelNodes().stream()
-                    .map(node -> new Work(node, new ArrayList<>(node.sources), List.of(newValue.id)))
-                    .toList();
+            List<NodeEntity> topLevelNodes = folder.group.getTopLevelNodes();
+            List<Work> works;
+            List<TopLevelWorkTemplate> templates = null;
 
             Set<Long> ephemeralNodeIds = Collections.emptySet();
             Set<Long> evictableNodeIds = Collections.emptySet();
             UploadNodeGraph nodeGraph = null;
-            if (works.isEmpty()) {
+            if (topLevelNodes.isEmpty()) {
+                works = List.of();
+                templates = List.of();
                 tracking.completed = true;
             } else {
                 nodeGraph = buildUploadNodeGraph(folder);
-                // Pre-compute ancestor node IDs while the Hibernate session is open,
-                // before registering trackers and enqueueing post-commit.
-                for (Work work : works) {
-                    if (nodeGraph != null && work.getActiveNodes().size() == 1) {
-                        Long activeId = work.getActiveNodes().iterator().next().id;
-                        if (activeId != null && nodeGraph.containsNode(activeId)) {
-                            work.setPrecomputedAncestors(nodeGraph.getAncestorNodeIds(activeId));
+                boolean canBuildTemplates = nodeGraph != null;
+                List<TopLevelWorkTemplate> builtTemplates = canBuildTemplates ? new ArrayList<>(topLevelNodes.size()) : null;
+                works = new ArrayList<>(topLevelNodes.size());
+                List<Long> rootIds = List.of(newValue.id);
+                for (NodeEntity node : topLevelNodes) {
+                    if (canBuildTemplates && node.id != null && nodeGraph.containsNode(node.id)) {
+                        List<NodeEntity> sourceStubs = nodeGraph.getSourceStubs(node.id);
+                        if (!sourceStubs.isEmpty()) {
+                            NodeEntity activeStub = nodeGraph.stubById.get(node.id);
+                            Set<Long> ancestors = nodeGraph.getAncestorNodeIds(node.id);
+                            builtTemplates.add(new TopLevelWorkTemplate(activeStub, sourceStubs, ancestors));
+                            Work w = new Work(activeStub, sourceStubs, rootIds);
+                            w.setPrecomputedAncestors(ancestors);
+                            works.add(w);
                             continue;
                         }
                     }
-                    work.precomputeAncestors();
+                    canBuildTemplates = false;
+                    Work w = new Work(node, new ArrayList<>(node.sources), rootIds);
+                    if (nodeGraph != null && node.id != null && nodeGraph.containsNode(node.id)) {
+                        w.setPrecomputedAncestors(nodeGraph.getAncestorNodeIds(node.id));
+                    } else {
+                        w.precomputeAncestors();
+                    }
+                    works.add(w);
                 }
+                if (canBuildTemplates) {
+                    templates = Collections.unmodifiableList(builtTemplates);
+                }
+
                 List<Object[]> nodeFlags = queryUploadNodeFlags(folder.group.id);
                 Set<Long> eph = new HashSet<>();
                 Set<Long> evict = new HashSet<>();
@@ -1276,15 +1916,36 @@ public class ValueService implements ValueServiceInterface {
                 ephemeralNodeIds = Collections.unmodifiableSet(eph);
                 evictableNodeIds = Collections.unmodifiableSet(evict);
             }
+            FolderUploadMetadata cacheable = templates != null
+                    ? new FolderUploadMetadata(
+                            folder.id, folder.name, folder.group.id, folder.group.root.id,
+                            templates, ephemeralNodeIds, evictableNodeIds, nodeGraph)
+                    : null;
             return new RootCreation(newValue.id, folder.group.root.id, folder.id, folder.name,
-                    works, ephemeralNodeIds, evictableNodeIds, nodeGraph);
+                    works, ephemeralNodeIds, evictableNodeIds, nodeGraph, cacheable);
         });
+        if (created.cacheableMetadata() != null) {
+            synchronized (folderUploadCacheLock) {
+                if (folderUploadCacheEpoch.get() == missEpoch) {
+                    if (folderUploadCache.size() >= FOLDER_UPLOAD_CACHE_MAX
+                            && !folderUploadCache.containsKey(folderId)) {
+                        folderUploadCache.clear();
+                    }
+                    folderUploadCache.put(folderId, created.cacheableMetadata());
+                }
+            }
+        }
         if (!created.works().isEmpty()) {
             // Register in-flight upload context and tracker strictly AFTER
             // callInNewTransaction commits, before worker threads wake up.
+            boolean graphFresh = folderUploadCacheEpoch.get() == missEpoch;
             UploadContext ctx = new UploadContext(
                     created.rootValueId(), created.rootNodeId(), created.folderId(), created.folderName(),
-                    data, created.ephemeralNodeIds(), created.evictableNodeIds(), created.nodeGraph());
+                    data, created.ephemeralNodeIds(), created.evictableNodeIds(),
+                    graphFresh ? created.nodeGraph() : null);
+            if (!graphFresh) {
+                ctx.ephemeralFlagsStale = true;
+            }
             inFlightUploads.put(created.rootValueId(), ctx);
             uploadByValueId.put(created.rootValueId(), ctx);
             InFlightValue rootVal = ctx.byValueId.get(created.rootValueId());
@@ -1547,7 +2208,7 @@ public class ValueService implements ValueServiceInterface {
             return cached;
         }
         long invEpochBefore;
-        long nodeVerBefore;
+        long nodeInvBefore;
         synchronized (seriesInstallLock) {
             cached = nodeHasAnyValueCache.get(nodeId);
             if (cached != null) {
@@ -1555,7 +2216,7 @@ public class ValueService implements ValueServiceInterface {
             }
             activeSeriesLoads.incrementAndGet();
             invEpochBefore = globalSeriesInvalidationEpoch.get();
-            nodeVerBefore = nodeVersionLocked(nodeId);
+            nodeInvBefore = nodeInvalidationVersionLocked(nodeId);
         }
         boolean exists;
         try {
@@ -1567,7 +2228,8 @@ public class ValueService implements ValueServiceInterface {
         if (canInstall) {
             synchronized (seriesInstallLock) {
                 if (globalSeriesInvalidationEpoch.get() == invEpochBefore
-                        && nodeVersionLocked(nodeId) == nodeVerBefore) {
+                        && nodeInvalidationVersionLocked(nodeId) == nodeInvBefore
+                        && (exists || !Boolean.TRUE.equals(nodeHasAnyValueCache.get(nodeId)))) {
                     if (nodeHasAnyValueCache.size() >= NODE_HAS_VALUE_CACHE_MAX_ENTRIES) {
                         nodeHasAnyValueCache.clear();
                     }
@@ -1992,59 +2654,326 @@ public class ValueService implements ValueServiceInterface {
             return getRangeValueForDistinctDomainValues(
                     rangeNodeId, domainNodeId, domainValue, fingerprintId, fingerprintValue, groupNodeId, before, after);
         }
-        long scopeStartCommit = scope.startCommitCounter();
         SeriesKey key = new SeriesKey(rangeNodeId, domainNodeId, fingerprintId, fingerprintValue, groupNodeId);
-        CachedSeries cached = seriesCache.get(key);
+        return getOrLoadCachedSeries(key, scope.startCommitCounter(), false).slice(domainValue, before, after);
+    }
+
+    /**
+     * Cache-backed variant of {@link #getRangeValueForDistinctDomainValues(long, long, JqValue, JqValue, long, JqValue, long)}
+     * for {@link WorkService}-managed change detection (e.g., checking existing detections
+     * within a domain window). Loads all fingerprints for {@code (rangeNodeId, domainNodeId,
+     * fingerprintId, groupNodeId)} in a single query with single-flight deduplication and
+     * incremental post-commit write-through, avoiding per-fingerprint cold-miss queries.
+     */
+    public HashedLists<JqValue, GroupRangeValue> getRangeValueForDistinctDomainValuesCached(
+            long rangeNodeId, long domainNodeId, JqValue minDomainValue, JqValue maxDomainValue,
+            long fingerprintId, JqValue fingerprintValue, long groupNodeId) {
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope == null || minDomainValue == null || maxDomainValue == null || fingerprintValue == null) {
+            return getRangeValueForDistinctDomainValues(
+                    rangeNodeId, domainNodeId, minDomainValue, maxDomainValue, fingerprintId, fingerprintValue, groupNodeId);
+        }
+        DetectionSeriesGroupKey key = new DetectionSeriesGroupKey(
+                rangeNodeId, domainNodeId, fingerprintId, groupNodeId);
+        return getOrLoadDetectionGroup(key, scope.startCommitCounter())
+                .sliceRange(fingerprintValue, minDomainValue, maxDomainValue);
+    }
+
+    private CachedDetectionGroup getOrLoadDetectionGroup(DetectionSeriesGroupKey key, long scopeStartCommit) {
+        CachedDetectionGroup cached = detectionGroupCache.get(key);
         if (cached != null) {
-            return cached.slice(domainValue, before, after);
+            return cached;
         }
 
-        long invalidationEpochBefore;
-        long rVerBefore;
-        long dVerBefore;
-        long fVerBefore;
-        long gVerBefore;
+        PendingDetectionGroupLoad existingPending;
+        PendingDetectionGroupLoad ownPending = null;
+        long invalidationEpochBefore = 0;
+        long rInvBefore = 0;
+        long dInvBefore = 0;
+        long fInvBefore = 0;
+        long gInvBefore = 0;
+        synchronized (seriesInstallLock) {
+            cached = detectionGroupCache.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            existingPending = pendingDetectionGroupLoads.get(key);
+            if (existingPending == null) {
+                ownPending = new PendingDetectionGroupLoad();
+                pendingDetectionGroupLoads.put(key, ownPending);
+                linkPendingDetectionGroupKeyLocked(key);
+                activeSeriesLoads.incrementAndGet();
+                invalidationEpochBefore = globalSeriesInvalidationEpoch.get();
+                rInvBefore = nodeInvalidationVersionLocked(key.rangeNodeId);
+                dInvBefore = nodeInvalidationVersionLocked(key.domainNodeId);
+                fInvBefore = nodeInvalidationVersionLocked(key.fingerprintNodeId);
+                gInvBefore = nodeInvalidationVersionLocked(key.groupNodeId);
+            }
+        }
+
+        if (existingPending != null) {
+            try {
+                return existingPending.future.get(SINGLE_FLIGHT_WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                CachedDetectionGroup retry = detectionGroupCache.get(key);
+                if (retry != null) {
+                    return retry;
+                }
+                return loadAllFingerprintsSeriesFromDb(key);
+            }
+        }
+
+        CachedDetectionGroup loaded = null;
+        Throwable failure = null;
+        try {
+            loaded = loadAllFingerprintsSeriesFromDb(key);
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            activeSeriesLoads.decrementAndGet();
+            if (loaded != null) {
+                boolean canInstall = !db.isSQLite() || globalSeriesCommitCounter.get() == scopeStartCommit;
+                synchronized (seriesInstallLock) {
+                    if (pendingDetectionGroupLoads.get(key) == ownPending) {
+                        pendingDetectionGroupLoads.remove(key);
+                        unlinkPendingDetectionGroupKeyLocked(key);
+                    }
+                    boolean installed = false;
+                    if (canInstall
+                            && globalSeriesInvalidationEpoch.get() == invalidationEpochBefore
+                            && nodeInvalidationVersionLocked(key.rangeNodeId) == rInvBefore
+                            && nodeInvalidationVersionLocked(key.domainNodeId) == dInvBefore
+                            && nodeInvalidationVersionLocked(key.fingerprintNodeId) == fInvBefore
+                            && nodeInvalidationVersionLocked(key.groupNodeId) == gInvBefore
+                            && !detectionGroupCache.containsKey(key)) {
+                        ownPending.applyBufferedAndBind(loaded, true);
+                        detectionGroupCache.put(key, loaded);
+                        detectionGroupInsertionOrder.add(key);
+                        linkDetectionGroupKeyLocked(key);
+                        evictDetectionGroupsIfOverLimitLocked(key);
+                        installed = true;
+                    }
+                    if (!installed) {
+                        ownPending.applyBufferedAndBind(loaded, false);
+                    }
+                }
+                ownPending.future.complete(loaded);
+            } else {
+                synchronized (seriesInstallLock) {
+                    if (pendingDetectionGroupLoads.get(key) == ownPending) {
+                        pendingDetectionGroupLoads.remove(key);
+                        unlinkPendingDetectionGroupKeyLocked(key);
+                    }
+                }
+                ownPending.future.completeExceptionally(failure != null ? failure : new IllegalStateException("Detection group load failed"));
+            }
+        }
+        return loaded;
+    }
+
+    private static JqValue parseRawValueColumn(Object raw) {
+        if (raw == null) {
+            return JqNull.NULL;
+        }
+        if (raw instanceof byte[] bytes) {
+            return JqValues.parse(bytes);
+        }
+        return JqValues.parse(raw.toString());
+    }
+
+    @SuppressWarnings("unchecked")
+    private CachedDetectionGroup loadAllFingerprintsSeriesFromDb(DetectionSeriesGroupKey key) {
+        Set<Long> allowedRangeAncNodeIds = computeAllowedAncestorNodeIds(key.groupNodeId, key.rangeNodeId);
+        Set<Long> allowedFpDescNodeIds = computeAllowedDescendantNodeIds(key.groupNodeId, key.fingerprintNodeId);
+        Set<Long> allowedDomainDescNodeIds = computeAllowedDescendantNodeIds(key.groupNodeId, key.domainNodeId);
+
+        String rangeAncFilter = allowedRangeAncNodeIds != null ? " and v.node_id in (:allowedRangeAncNodeIds)" : "";
+        String fpDescWhere = key.fingerprintNodeId == key.groupNodeId
+                ? "where 1 = 0"
+                : (allowedFpDescNodeIds != null ? "where v.node_id in (:allowedFpDescNodeIds)" : "");
+        String domainDescWhere = key.domainNodeId == key.groupNodeId
+                ? "where 1 = 0"
+                : (allowedDomainDescNodeIds != null ? "where v.node_id in (:allowedDomainDescNodeIds)" : "");
+
+        String sql = ("""
+            with recursive range_ancestors(vid, nid, rid) as (
+              select v.id, v.node_id, v.id
+              from value v where v.node_id = :rangeNodeId
+              union
+              select v.id, v.node_id, a.rid
+              from value v join value_edge ve on v.id = ve.parent_id join range_ancestors a on a.vid = ve.child_id
+              where a.nid <> :groupNodeId RANGE_ANC_FILTER
+            ),
+            group_ranges(gid, gnid, rid) as materialized (
+              select vid, nid, rid from range_ancestors where nid = :groupNodeId
+            ),
+            fp_desc(vid, nid, gid) as (
+              select gid, gnid, gid from group_ranges
+              union
+              select v.id, v.node_id, f.gid
+              from value v join value_edge ve on v.id = ve.child_id join fp_desc f on f.vid = ve.parent_id
+              FP_DESC_WHERE
+            ),
+            domain_desc(vid, nid, gid) as (
+              select gid, gnid, gid from group_ranges
+              union
+              select v.id, v.node_id, d.gid
+              from value v join value_edge ve on v.id = ve.child_id join domain_desc d on d.vid = ve.parent_id
+              DOMAIN_DESC_WHERE
+            )
+            select vf.data as fp_data,
+                   vd.data as dom_data,
+                   gr.gid,
+                   d.vid as did,
+                   gr.rid,
+                   vr.data as range_data
+            from group_ranges gr
+            join fp_desc f on f.gid = gr.gid and f.nid = :fingerprintId
+            join value vf on vf.id = f.vid and vf.node_id = :fingerprintId
+            join domain_desc d on d.gid = gr.gid and d.nid = :domainNodeId
+            join value vd on vd.id = d.vid and vd.node_id = :domainNodeId
+            join value vr on vr.id = gr.rid and vr.node_id = :rangeNodeId
+            where vf.data is not null and vd.data is not null
+            """)
+                .replace("RANGE_ANC_FILTER", rangeAncFilter)
+                .replace("FP_DESC_WHERE", fpDescWhere)
+                .replace("DOMAIN_DESC_WHERE", domainDescWhere);
+
+        var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
+        query
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("rangeNodeId", key.rangeNodeId)
+                .setParameter("domainNodeId", key.domainNodeId)
+                .setParameter("fingerprintId", key.fingerprintNodeId)
+                .setParameter("groupNodeId", key.groupNodeId);
+        if (allowedRangeAncNodeIds != null) {
+            query.setParameter("allowedRangeAncNodeIds", allowedRangeAncNodeIds);
+        }
+        if (key.fingerprintNodeId != key.groupNodeId && allowedFpDescNodeIds != null) {
+            query.setParameter("allowedFpDescNodeIds", allowedFpDescNodeIds);
+        }
+        if (key.domainNodeId != key.groupNodeId && allowedDomainDescNodeIds != null) {
+            query.setParameter("allowedDomainDescNodeIds", allowedDomainDescNodeIds);
+        }
+
+        CachedDetectionGroup group = new CachedDetectionGroup();
+        query.getResultStream().forEach(row -> {
+            if (row[0] == null || row[1] == null) {
+                return;
+            }
+            JqValue fpVal = parseRawValueColumn(row[0]);
+            JqValue domVal = parseRawValueColumn(row[1]);
+            long gid = ((Number) row[2]).longValue();
+            long did = ((Number) row[3]).longValue();
+            long rid = ((Number) row[4]).longValue();
+            JqValue rangeVal = parseRawValueColumn(row[5]);
+            group.addIfAbsent(fpVal, domVal, new GroupRangeValue(gid, did, rid, rangeVal));
+        });
+        return group;
+    }
+
+    private CachedSeries getOrLoadCachedSeries(SeriesKey key, long scopeStartCommit, boolean preferRangeFirst) {
+        CachedSeries cached = seriesCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+
+        PendingSeriesLoad existingPending;
+        PendingSeriesLoad ownPending = null;
+        long invalidationEpochBefore = 0;
+        long rInvBefore = 0;
+        long dInvBefore = 0;
+        long fInvBefore = 0;
+        long gInvBefore = 0;
         synchronized (seriesInstallLock) {
             cached = seriesCache.get(key);
             if (cached != null) {
-                return cached.slice(domainValue, before, after);
+                return cached;
             }
-            activeSeriesLoads.incrementAndGet();
-            invalidationEpochBefore = globalSeriesInvalidationEpoch.get();
-            rVerBefore = nodeVersionLocked(rangeNodeId);
-            dVerBefore = nodeVersionLocked(domainNodeId);
-            fVerBefore = nodeVersionLocked(fingerprintId);
-            gVerBefore = nodeVersionLocked(groupNodeId);
+            existingPending = pendingSeriesLoads.get(key);
+            if (existingPending == null) {
+                ownPending = new PendingSeriesLoad();
+                pendingSeriesLoads.put(key, ownPending);
+                linkPendingSeriesKeyLocked(key);
+                activeSeriesLoads.incrementAndGet();
+                invalidationEpochBefore = globalSeriesInvalidationEpoch.get();
+                rInvBefore = nodeInvalidationVersionLocked(key.rangeNodeId);
+                dInvBefore = nodeInvalidationVersionLocked(key.domainNodeId);
+                fInvBefore = nodeInvalidationVersionLocked(key.fingerprintNodeId);
+                gInvBefore = nodeInvalidationVersionLocked(key.groupNodeId);
+            }
         }
 
-        CachedSeries loaded;
+        if (existingPending != null) {
+            try {
+                return existingPending.future.get(SINGLE_FLIGHT_WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                CachedSeries retry = seriesCache.get(key);
+                if (retry != null) {
+                    return retry;
+                }
+                return loadFullSeriesFromDb(key, preferRangeFirst);
+            }
+        }
+
+        CachedSeries loaded = null;
+        Throwable failure = null;
         try {
-            loaded = loadFullSeriesFromDb(key);
+            loaded = loadFullSeriesFromDb(key, preferRangeFirst);
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
         } finally {
             activeSeriesLoads.decrementAndGet();
-        }
-
-        boolean canInstall = !db.isSQLite() || globalSeriesCommitCounter.get() == scopeStartCommit;
-        if (canInstall) {
-            synchronized (seriesInstallLock) {
-                if (globalSeriesInvalidationEpoch.get() == invalidationEpochBefore
-                        && nodeVersionLocked(rangeNodeId) == rVerBefore
-                        && nodeVersionLocked(domainNodeId) == dVerBefore
-                        && nodeVersionLocked(fingerprintId) == fVerBefore
-                        && nodeVersionLocked(groupNodeId) == gVerBefore
-                        && !seriesCache.containsKey(key)) {
-                    seriesCache.put(key, loaded);
-                    seriesInsertionOrder.add(key);
-                    linkSeriesKeyLocked(rangeNodeId, key);
-                    linkSeriesKeyLocked(domainNodeId, key);
-                    linkSeriesKeyLocked(fingerprintId, key);
-                    linkSeriesKeyLocked(groupNodeId, key);
-                    totalCachedSeriesPoints += loaded.size();
-                    evictSeriesIfOverLimitLocked(key);
+            if (loaded != null) {
+                boolean canInstall = !db.isSQLite() || globalSeriesCommitCounter.get() == scopeStartCommit;
+                synchronized (seriesInstallLock) {
+                    if (pendingSeriesLoads.get(key) == ownPending) {
+                        pendingSeriesLoads.remove(key);
+                        unlinkPendingSeriesKeyLocked(key);
+                    }
+                    boolean installed = false;
+                    if (canInstall
+                            && globalSeriesInvalidationEpoch.get() == invalidationEpochBefore
+                            && nodeInvalidationVersionLocked(key.rangeNodeId) == rInvBefore
+                            && nodeInvalidationVersionLocked(key.domainNodeId) == dInvBefore
+                            && nodeInvalidationVersionLocked(key.fingerprintNodeId) == fInvBefore
+                            && nodeInvalidationVersionLocked(key.groupNodeId) == gInvBefore
+                            && !seriesCache.containsKey(key)) {
+                        ownPending.applyBufferedAndBind(loaded, true);
+                        seriesCache.put(key, loaded);
+                        seriesInsertionOrder.add(key);
+                        linkSeriesKeyLocked(key.rangeNodeId, key);
+                        linkSeriesKeyLocked(key.domainNodeId, key);
+                        linkSeriesKeyLocked(key.fingerprintNodeId, key);
+                        linkSeriesKeyLocked(key.groupNodeId, key);
+                        totalCachedSeriesPoints += loaded.size();
+                        evictSeriesIfOverLimitLocked(key);
+                        installed = true;
+                    }
+                    if (!installed) {
+                        ownPending.applyBufferedAndBind(loaded, false);
+                    }
                 }
+                ownPending.future.complete(loaded);
+            } else {
+                synchronized (seriesInstallLock) {
+                    if (pendingSeriesLoads.get(key) == ownPending) {
+                        pendingSeriesLoads.remove(key);
+                        unlinkPendingSeriesKeyLocked(key);
+                    }
+                }
+                ownPending.future.completeExceptionally(failure != null ? failure : new IllegalStateException("Series load failed"));
             }
         }
-        return loaded.slice(domainValue, before, after);
+        return loaded;
     }
 
     private record DomainSeriesQueryPlan(
@@ -2059,14 +2988,21 @@ public class ValueService implements ValueServiceInterface {
 
     private DomainSeriesQueryPlan buildDomainGroupedSeriesPlan(
             long rangeNodeId, long domainNodeId, long fingerprintId, long groupNodeId) {
+        return buildDomainGroupedSeriesPlan(rangeNodeId, domainNodeId, fingerprintId, groupNodeId, false);
+    }
+
+    private DomainSeriesQueryPlan buildDomainGroupedSeriesPlan(
+            long rangeNodeId, long domainNodeId, long fingerprintId, long groupNodeId, boolean preferRangeFirst) {
         Set<Long> allowedFpAncNodeIds = computeAllowedAncestorNodeIds(groupNodeId, fingerprintId);
         Set<Long> allowedRangeAncNodeIds = computeAllowedAncestorNodeIds(groupNodeId, rangeNodeId);
         // When the range node has strictly fewer ancestor node types to groupNodeId than the
         // fingerprint node (e.g. multi-schema combiner trees above fingerprint where each run's
         // datasets all share a run-level fingerprint while each RD range node only exists on a
-        // subset of datasets), start from rangeNodeId -> groupNodeId before verifying fingerprint.
-        if (allowedRangeAncNodeIds != null && allowedFpAncNodeIds != null
-                && allowedRangeAncNodeIds.size() < allowedFpAncNodeIds.size()) {
+        // subset of datasets), or when preferRangeFirst is set for sparse detection nodes,
+        // start from rangeNodeId -> groupNodeId before verifying fingerprint.
+        if (allowedRangeAncNodeIds != null
+                && (preferRangeFirst
+                        || (allowedFpAncNodeIds != null && allowedRangeAncNodeIds.size() < allowedFpAncNodeIds.size()))) {
             Set<Long> allowedFpDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, fingerprintId);
             Set<Long> allowedDomainDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, domainNodeId);
             String rangeAncFilter = " and v.node_id in (:allowedRangeAncNodeIds)";
@@ -2211,10 +3147,10 @@ public class ValueService implements ValueServiceInterface {
     }
 
     @SuppressWarnings("unchecked")
-    private CachedSeries loadFullSeriesFromDb(SeriesKey key) {
+    private CachedSeries loadFullSeriesFromDb(SeriesKey key, boolean preferRangeFirst) {
         byte[] fpBytes = JqValues.serializeToBytes(key.fingerprintValue);
         DomainSeriesQueryPlan plan = buildDomainGroupedSeriesPlan(
-                key.rangeNodeId, key.domainNodeId, key.fingerprintNodeId, key.groupNodeId);
+                key.rangeNodeId, key.domainNodeId, key.fingerprintNodeId, key.groupNodeId, preferRangeFirst);
         String sql = plan.cteSql() + "\nselect domain, data from domain_grouped order by domain asc";
         if (db.isSQLite()) {
             sql = adaptDomainSeriesSqlForSqlite(sql);

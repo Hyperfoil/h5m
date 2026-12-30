@@ -15,6 +15,10 @@ import java.time.LocalDateTime;
  * Recalculation records have {@code nodeId} set (the target node being recalculated).
  */
 @Entity(name = "processing")
+@Table(indexes = {
+    @Index(name = "idx_processing_completed_value", columnList = "completed, value_id"),
+    @Index(name = "idx_processing_folder_completed", columnList = "folder_id, completed")
+})
 public class ProcessingEntity extends PanacheEntityBase {
 
     @Id

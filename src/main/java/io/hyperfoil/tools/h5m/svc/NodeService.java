@@ -737,7 +737,7 @@ public class NodeService implements NodeServiceInterface {
                         //find previous rd before the current domainValue
                         HashedLists<JqValue, ValueService.GroupRangeValue> detectionsRangeDomains =
                                 (relDiff.id != null && valueService.hasAnyValueForNode(relDiff.id))
-                                        ? valueService.getRangeValueForDistinctDomainValues(
+                                        ? valueService.getRangeValueForDistinctDomainValuesCached(
                                                 relDiff.id,
                                                 relDiff.getDomainNode().id,
                                                 domainValues.getFirst(),
