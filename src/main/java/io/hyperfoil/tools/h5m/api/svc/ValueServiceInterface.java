@@ -1,6 +1,7 @@
 package io.hyperfoil.tools.h5m.api.svc;
 
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.h5m.api.UploadSource;
 import io.hyperfoil.tools.h5m.api.Value;
 
 import java.util.List;
@@ -12,14 +13,18 @@ import java.util.Map;
 public interface ValueServiceInterface {
 
     /**
-     * Creates a root value in a folder and kicks off the calculation pipeline.
-     * Use {@link ProcessingServiceInterface#awaitIngestion} to wait for ingestion to complete.
+     * Creates a root value in a folder, records where it came from, and kicks off the
+     * calculation pipeline. Use {@link ProcessingServiceInterface#awaitIngestion} to wait
+     * for ingestion to complete.
      *
      * @param folderId The ID of the folder.
      * @param data The JSON data.
-     * @return the root value ID
+     * @param source How the upload arrived; may be null.
+     * @param sourceRef The file name or URL it came from; may be null.
+     * @param size The payload size in bytes; may be null when unknown.
+     * @return the root value ID, which is also the upload ID
      */
-    long createRootValue(long folderId, JqValue data);
+    long createRootValue(long folderId, JqValue data, UploadSource source, String sourceRef, Long size);
 
     /**
      * Purges all values.

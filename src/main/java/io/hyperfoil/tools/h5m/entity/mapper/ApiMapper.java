@@ -8,6 +8,7 @@ import io.hyperfoil.tools.h5m.entity.NodeGroupEntity;
 import io.hyperfoil.tools.h5m.entity.NotificationChannelEntity;
 import io.hyperfoil.tools.h5m.entity.NotificationEntity;
 import io.hyperfoil.tools.h5m.entity.TeamEntity;
+import io.hyperfoil.tools.h5m.entity.UploadEntity;
 import io.hyperfoil.tools.h5m.entity.UserEntity;
 import io.hyperfoil.tools.h5m.entity.ValueEntity;
 import io.hyperfoil.tools.h5m.entity.ViewEntity;
@@ -36,6 +37,8 @@ public interface ApiMapper {
     NodeGroup toNodeGroup(NodeGroupEntity nodeGroup, @Context CycleAvoidingContext context);
 
     Value toValue(ValueEntity value, @Context CycleAvoidingContext context);
+
+    Upload toUpload(UploadEntity upload);
 
     @Mapping(target = "folderId", source = "folder.id")
     View toView(ViewEntity view);

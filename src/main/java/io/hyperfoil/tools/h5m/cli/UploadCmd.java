@@ -10,6 +10,7 @@ import jakarta.inject.Inject;
 import jakarta.persistence.NoResultException;
 
 import io.hyperfoil.tools.h5m.api.Folder;
+import io.hyperfoil.tools.h5m.api.UploadSource;
 import io.hyperfoil.tools.h5m.api.Value;
 import io.hyperfoil.tools.h5m.api.svc.FolderServiceInterface;
 import io.hyperfoil.tools.h5m.api.svc.ProcessingServiceInterface;
@@ -79,7 +80,8 @@ public class UploadCmd implements Command<H5mCommandInvocation> {
                 JqValue read = JqValues.parse(new String(java.nio.file.Files.readAllBytes(f.toPath())));
                 if (read != null) {
                     try {
-                        long uploadId = valueService.createRootValue(folder.id(), read);
+                        long uploadId = valueService.createRootValue(folder.id(), read,
+                                UploadSource.CLI, f.getPath(), f.length());
                         uploadIds.add(uploadId);
                         if (todo.size() > 1) {
                             invocation.println(f.getName() + " -> processing id: " + uploadId);

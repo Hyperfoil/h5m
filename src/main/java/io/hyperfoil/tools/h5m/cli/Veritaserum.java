@@ -188,7 +188,8 @@ public class Veritaserum implements Command<H5mCommandInvocation> {
                             continue;
                         }
                         invocation.println("Uploading run " + runId);
-                        long uploadId = valueService.createRootValue(folder.id(),runData);
+                        long uploadId = valueService.createRootValue(folder.id(), runData,
+                                UploadSource.LEGACY, "run " + runId, null);
                         boolean ok = processingService.awaitIngestion(uploadId,3,TimeUnit.MINUTES);
                         if (!ok) {
                             invocation.println("upload failed");

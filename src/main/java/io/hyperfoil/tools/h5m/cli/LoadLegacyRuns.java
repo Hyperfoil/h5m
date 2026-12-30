@@ -6,6 +6,7 @@ import io.hyperfoil.tools.h5m.svc.ValueService;
 import io.agroal.api.AgroalDataSource;
 import io.agroal.api.configuration.supplier.AgroalPropertiesReader;
 import io.hyperfoil.tools.h5m.api.Folder;
+import io.hyperfoil.tools.h5m.api.UploadSource;
 import io.hyperfoil.tools.h5m.api.svc.ProcessingServiceInterface;
 import io.hyperfoil.tools.h5m.svc.FolderService;
 import io.hyperfoil.tools.h5m.svc.WorkService;
@@ -161,7 +162,8 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                             // getCharacterStream() path required.
                             byte[] bytes = rs.getBytes("data");
                             JqValue data = JqValues.parse(bytes);
-                            batchUploadIds.add(valueService.createRootValue(folder.id(), data));
+                            batchUploadIds.add(valueService.createRootValue(folder.id(), data,
+                                    UploadSource.LEGACY, "run " + id, (long) bytes.length));
                             count++;
                             batchCount++;
                             if (batch > 0 && batchCount >= batch) {
