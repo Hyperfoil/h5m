@@ -20,6 +20,7 @@ import io.hyperfoil.tools.h5m.api.svc.NodeGroupServiceInterface;
 import io.hyperfoil.tools.h5m.api.svc.NodeServiceInterface;
 import io.hyperfoil.tools.h5m.api.svc.ValueServiceInterface;
 import io.hyperfoil.tools.h5m.entity.ValueEntity;
+import io.hyperfoil.tools.h5m.svc.ValueService;
 
 @CommandDefinition(name = "show", description = "Show the JSON data for a specific run (upload)", generateHelp = true)
 public class RunShowCmd implements Command<H5mCommandInvocation>, FolderAware {
@@ -29,6 +30,9 @@ public class RunShowCmd implements Command<H5mCommandInvocation>, FolderAware {
 
     @Inject
     ValueServiceInterface valueService;
+
+    @Inject
+    ValueService valueServiceImpl;
 
     @Inject
     NodeServiceInterface nodeService;
@@ -96,8 +100,8 @@ public class RunShowCmd implements Command<H5mCommandInvocation>, FolderAware {
                 return showNodeValue(invocation, rootValue, ng);
             }
 
-            // Default: show the root value's data
-            JqValue data = rootValue.data;
+            // Default: show the root value's data (stored in upload_payload for root uploads)
+            JqValue data = valueServiceImpl.getValueData(rootValue.id);
             if (data == null || data.isNull()) {
                 invocation.println("Run " + rootValue.id + " has no data");
                 return CommandResult.SUCCESS;

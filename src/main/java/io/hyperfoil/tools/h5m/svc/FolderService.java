@@ -233,8 +233,9 @@ public class FolderService implements FolderServiceInterface {
         List<ValueEntity> uploads = valueService.getValues(root);
         JqValue merged = JqObject.EMPTY;
         for (ValueEntity upload : uploads) {
-            if (upload.data != null) {
-                JqValue schema = JqValues.typeStructure(upload.data);
+            JqValue data = valueService.resolveData(upload);
+            if (data != null) {
+                JqValue schema = JqValues.typeStructure(data);
                 merged = JqValues.mergeTypeStructures(merged, schema);
             }
         }

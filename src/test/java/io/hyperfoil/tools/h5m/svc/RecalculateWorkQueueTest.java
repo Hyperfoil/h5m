@@ -9,6 +9,7 @@ import io.hyperfoil.tools.h5m.api.ViewComponent;
 import io.agroal.api.AgroalDataSource;
 import io.hyperfoil.tools.h5m.entity.FolderEntity;
 import io.hyperfoil.tools.h5m.entity.NodeEntity;
+import io.hyperfoil.tools.h5m.entity.UploadPayloadEntity;
 import io.hyperfoil.tools.h5m.entity.ValueEntity;
 import io.hyperfoil.tools.h5m.entity.node.JqNode;
 import io.hyperfoil.tools.h5m.entity.work.Work;
@@ -1113,6 +1114,110 @@ public class RecalculateWorkQueueTest {
                 assertTrue(indexNames.contains("idx_processing_folder_completed"),
                         "processing table must have idx_processing_folder_completed, found: " + indexNames);
             }
+            try (var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery(
+                         "SELECT attstorage FROM pg_attribute " +
+                         "WHERE attrelid = to_regclass('upload_payload') AND attname = 'payload' AND NOT attisdropped")) {
+                assertTrue(rs.next(), "upload_payload.payload column must exist in pg_attribute");
+                assertEquals("e", rs.getString(1),
+                        "PostgresStorageInitializer should configure EXTERNAL ('e') storage on upload_payload.payload");
+            }
+        }
+    }
+
+    @Test
+    public void uploadPayloadStoresZstdCompressedRootAndSupportsReadRecalcStructureAndDelete() throws Exception {
+        String testName = StackWalker.getInstance()
+                .walk(s -> s.skip(0).findFirst())
+                .get()
+                .getMethodName();
+        tm.begin();
+        long folderId = folderService.create(testName).id();
+        FolderEntity folder = folderService.read(folderId);
+        long rootNodeId = folder.group.root.id;
+        NodeEntity extract = new JqNode("extract", ".metrics[0].score", folder.group.root);
+        extract.group = folder.group;
+        extract.persist();
+        tm.commit();
+
+        Runnable drainQueue = () -> {
+            while (!workService.getQueue().isEmpty()) {
+                Runnable todo = workService.getQueue().poll();
+                assertInstanceOf(Work.class, todo);
+                workService.execute((Work) todo);
+            }
+        };
+
+        // Build a repetitive >256B JSON payload so Zstd compresses it significantly
+        StringBuilder sb = new StringBuilder("{\"metrics\":[");
+        for (int i = 0; i < 64; i++) {
+            if (i > 0) sb.append(',');
+            sb.append("{\"name\":\"metric_").append(i).append("\",\"score\":").append(100 + i)
+              .append(",\"status\":\"ok\",\"region\":\"us-east-1\"}");
+        }
+        sb.append("]}");
+        byte[] rawBytes = sb.toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        JqValue expectedData = JqValues.parseDocument(rawBytes).toLazyJqValue();
+        UploadPayloadCodec.PreparedPayload prepared = UploadPayloadCodec.compress(rawBytes);
+        assertEquals(UploadPayloadEntity.CODEC_ZSTD, prepared.codec(), "Payload >= 256B should use Zstd codec");
+        assertTrue(prepared.payload().length < rawBytes.length / 2,
+                "Repetitive JSON should compress well with Zstd (" + prepared.payload().length + " vs " + rawBytes.length + ")");
+
+        long uploadId = valueService.createRootValue(folderId, expectedData, prepared);
+        drainQueue.run();
+
+        // 1) Raw value.data must be NULL for root upload; upload_payload must hold Zstd bytes
+        tm.begin();
+        try {
+            Object rawValueData = em.createNativeQuery("SELECT data FROM value WHERE id = :id")
+                    .setParameter("id", uploadId)
+                    .getSingleResult();
+            assertNull(rawValueData, "Root value.data column should be NULL when stored in upload_payload");
+
+            UploadPayloadEntity stored = UploadPayloadEntity.findById(uploadId);
+            assertNotNull(stored, "upload_payload row must exist for root value");
+            assertEquals(UploadPayloadEntity.CODEC_ZSTD, stored.codec);
+            assertEquals(rawBytes.length, stored.uncompressedSize);
+            assertEquals(prepared.payload().length, stored.payload.length);
+            tm.commit();
+        } catch (Throwable t) {
+            if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+            throw t;
+        }
+
+        // 2) Public read APIs (getValueData, getNodeValues, structure) must transparently decompress
+        assertEquals(expectedData, valueService.getValueData(uploadId),
+                "getValueData must transparently decompress root upload_payload");
+        List<Value> rootValues = valueService.getNodeValues(rootNodeId);
+        assertEquals(1, rootValues.size());
+        assertEquals(expectedData, rootValues.getFirst().data(),
+                "getNodeValues on root node must batch-decompress upload_payload");
+        JqValue schema = folderService.structure(folderId);
+        assertNotNull(schema.getField("metrics"), "folderService.structure must resolve root upload_payload");
+
+        // 3) Post-ingestion recalculation (no active UploadContext) must hydrate root from upload_payload
+        tm.begin();
+        NodeEntity managedExtract = nodeService.read(extract.id);
+        managedExtract.operation = ".metrics[1].score";
+        nodeService.update(managedExtract);
+        tm.commit();
+        processingService.recalculateNode(extract.id);
+        drainQueue.run();
+        List<Value> recalculated = valueService.getNodeValues(extract.id);
+        assertEquals(1, recalculated.size());
+        assertEquals(101L, recalculated.getFirst().data().longValue(),
+                "Recalculation must hydrate root ValueEntity from upload_payload");
+
+        // 4) Deleting folder must also delete upload_payload rows (no orphans)
+        folderService.delete(folderId);
+        tm.begin();
+        try {
+            assertNull(UploadPayloadEntity.findById(uploadId),
+                    "Deleting folder must remove associated upload_payload rows");
+            tm.commit();
+        } catch (Throwable t) {
+            if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+            throw t;
         }
     }
 

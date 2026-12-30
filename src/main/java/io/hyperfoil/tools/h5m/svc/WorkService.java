@@ -539,11 +539,12 @@ public class WorkService implements WorkServiceInterface {
             // ValueEntity graph into this Session (avoids cascadeOnFlush traversal).
             sourceValues = List.of(valueService.createDetachedRootEntity(uploadCtx));
         } else {
-            sourceValues = em.unwrap(Session.class)
-                    .findMultiple(ValueEntity.class, sourceIds)
-                    .stream()
-                    .filter(Objects::nonNull)
-                    .toList();
+            sourceValues = valueService.hydrateRootPayloads(
+                    em.unwrap(Session.class)
+                            .findMultiple(ValueEntity.class, sourceIds)
+                            .stream()
+                            .filter(Objects::nonNull)
+                            .toList());
         }
 
         // Reload active nodes in this transaction's persistence context —

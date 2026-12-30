@@ -6,11 +6,13 @@ import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.hyperfoil.tools.jjq.value.JqValues;
+import io.hyperfoil.tools.h5m.api.NodeType;
 import io.hyperfoil.tools.h5m.api.Value;
 import io.hyperfoil.tools.h5m.api.svc.ValueServiceInterface;
 import io.hyperfoil.tools.h5m.entity.FolderEntity;
 import io.hyperfoil.tools.h5m.entity.NodeEntity;
 import io.hyperfoil.tools.h5m.entity.ProcessingEntity;
+import io.hyperfoil.tools.h5m.entity.UploadPayloadEntity;
 import io.hyperfoil.tools.h5m.entity.ValueEntity;
 import io.hyperfoil.tools.h5m.entity.mapper.ApiMapper;
 import io.hyperfoil.tools.h5m.entity.work.Work;
@@ -125,6 +127,7 @@ public class ValueService implements ValueServiceInterface {
     @Override
     @Transactional
     public void purgeValues(){
+        em.createNativeQuery("delete from upload_payload").executeUpdate();
         em.createNativeQuery("delete from Value").executeUpdate();
         invalidateAllSeriesOnCommit();
     }
@@ -1549,11 +1552,115 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
+    private static boolean isRootEntity(ValueEntity value) {
+        return value != null && value.node != null && value.node.type() == NodeType.ROOT;
+    }
+
+    private JqValue loadUploadPayload(long valueId) {
+        UploadPayloadEntity payload = UploadPayloadEntity.findById(valueId);
+        return payload != null ? UploadPayloadCodec.decompressToJqValue(payload) : null;
+    }
+
+    private Map<Long, JqValue> loadUploadPayloads(Collection<Long> valueIds) {
+        if (valueIds == null || valueIds.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        List<UploadPayloadEntity> rows = em.createQuery(
+                "SELECT p FROM upload_payload p WHERE p.valueId IN :ids", UploadPayloadEntity.class)
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("ids", valueIds)
+                .getResultList();
+        if (rows.isEmpty()) {
+            return Collections.emptyMap();
+        }
+        Map<Long, JqValue> result = new HashMap<>(rows.size() * 2);
+        for (UploadPayloadEntity row : rows) {
+            JqValue decoded = UploadPayloadCodec.decompressToJqValue(row);
+            if (decoded != null) {
+                result.put(row.valueId, decoded);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * Hydrates root {@link ValueEntity} instances whose raw payload is stored in
+     * {@code upload_payload} (e.g., during recalculation or crash recovery when no
+     * active {@link UploadContext} exists). Returns detached copies for hydrated
+     * roots so managed {@code @Immutable} Hibernate entities are never mutated.
+     */
+    List<ValueEntity> hydrateRootPayloads(List<ValueEntity> values) {
+        if (values == null || values.isEmpty()) {
+            return values;
+        }
+        List<Long> missingRootIds = null;
+        for (int i = 0, size = values.size(); i < size; i++) {
+            ValueEntity v = values.get(i);
+            if (v != null && v.id != null && v.data == null && isRootEntity(v)) {
+                if (missingRootIds == null) {
+                    missingRootIds = new ArrayList<>(2);
+                }
+                missingRootIds.add(v.id);
+            }
+        }
+        if (missingRootIds == null) {
+            return values;
+        }
+        Map<Long, JqValue> resolved = new HashMap<>(missingRootIds.size() * 2);
+        List<Long> dbLookupIds = null;
+        for (Long id : missingRootIds) {
+            UploadContext ctx = inFlightUploads.get(id);
+            if (ctx != null && ctx.rootData != null) {
+                resolved.put(id, ctx.rootData);
+            } else {
+                if (dbLookupIds == null) {
+                    dbLookupIds = new ArrayList<>(missingRootIds.size());
+                }
+                dbLookupIds.add(id);
+            }
+        }
+        if (dbLookupIds != null) {
+            resolved.putAll(loadUploadPayloads(dbLookupIds));
+        }
+        if (resolved.isEmpty()) {
+            return values;
+        }
+        List<ValueEntity> result = new ArrayList<>(values.size());
+        for (int i = 0, size = values.size(); i < size; i++) {
+            ValueEntity v = values.get(i);
+            JqValue payload = (v != null && v.id != null && v.data == null) ? resolved.get(v.id) : null;
+            if (payload != null) {
+                ValueEntity copy = new ValueEntity();
+                copy.id = v.id;
+                copy.idx = v.idx;
+                copy.node = v.node;
+                copy.folder = v.folder;
+                copy.data = payload;
+                result.add(copy);
+            } else {
+                result.add(v);
+            }
+        }
+        return result;
+    }
+
     public JqValue resolveData(ValueEntity value) {
         if (value == null) return null;
         if (value.data != null) return value.data;
-        if (value.id != null && !inFlightEphemeralData.isEmpty()) {
-            return inFlightEphemeralData.get(value.id);
+        if (value.id != null) {
+            if (!inFlightEphemeralData.isEmpty()) {
+                JqValue ephemeral = inFlightEphemeralData.get(value.id);
+                if (ephemeral != null) {
+                    return ephemeral;
+                }
+            }
+            UploadContext ctx = inFlightUploads.get(value.id);
+            if (ctx != null && ctx.rootData != null) {
+                return ctx.rootData;
+            }
+            if (isRootEntity(value)) {
+                return loadUploadPayload(value.id);
+            }
         }
         return null;
     }
@@ -1627,13 +1734,69 @@ public class ValueService implements ValueServiceInterface {
 
     private Value toValueWithEphemeral(ValueEntity entity, CycleAvoidingContext ctx) {
         Value dto = apiMapper.toValue(entity, ctx);
-        if (dto != null && dto.data() == null && !inFlightEphemeralData.isEmpty()) {
-            JqValue ephemeral = inFlightEphemeralData.get(dto.id());
-            if (ephemeral != null) {
-                return new Value(dto.id(), ephemeral, dto.node(), dto.folder());
+        if (dto != null && dto.data() == null && dto.id() != null) {
+            if (!inFlightEphemeralData.isEmpty()) {
+                JqValue ephemeral = inFlightEphemeralData.get(dto.id());
+                if (ephemeral != null) {
+                    return new Value(dto.id(), ephemeral, dto.node(), dto.folder());
+                }
+            }
+            UploadContext uploadCtx = inFlightUploads.get(dto.id());
+            if (uploadCtx != null && uploadCtx.rootData != null) {
+                return new Value(dto.id(), uploadCtx.rootData, dto.node(), dto.folder());
+            }
+            if (isRootEntity(entity)) {
+                JqValue payload = loadUploadPayload(dto.id());
+                if (payload != null) {
+                    return new Value(dto.id(), payload, dto.node(), dto.folder());
+                }
             }
         }
         return dto;
+    }
+
+    private List<Value> toValuesWithEphemeralAndPayloads(List<ValueEntity> entities, CycleAvoidingContext ctx) {
+        if (entities == null || entities.isEmpty()) {
+            return List.of();
+        }
+        List<Long> missingRootIds = null;
+        for (int i = 0, size = entities.size(); i < size; i++) {
+            ValueEntity e = entities.get(i);
+            if (e != null && e.id != null && e.data == null
+                    && !inFlightEphemeralData.containsKey(e.id)
+                    && !inFlightUploads.containsKey(e.id)
+                    && isRootEntity(e)) {
+                if (missingRootIds == null) {
+                    missingRootIds = new ArrayList<>(4);
+                }
+                missingRootIds.add(e.id);
+            }
+        }
+        Map<Long, JqValue> rootPayloads = missingRootIds != null
+                ? loadUploadPayloads(missingRootIds)
+                : Collections.emptyMap();
+        List<Value> result = new ArrayList<>(entities.size());
+        for (int i = 0, size = entities.size(); i < size; i++) {
+            ValueEntity e = entities.get(i);
+            Value dto = apiMapper.toValue(e, ctx);
+            if (dto != null && dto.data() == null && dto.id() != null) {
+                JqValue resolved = !inFlightEphemeralData.isEmpty() ? inFlightEphemeralData.get(dto.id()) : null;
+                if (resolved == null) {
+                    UploadContext uploadCtx = inFlightUploads.get(dto.id());
+                    if (uploadCtx != null) {
+                        resolved = uploadCtx.rootData;
+                    }
+                }
+                if (resolved == null && !rootPayloads.isEmpty()) {
+                    resolved = rootPayloads.get(dto.id());
+                }
+                if (resolved != null) {
+                    dto = new Value(dto.id(), resolved, dto.node(), dto.folder());
+                }
+            }
+            result.add(dto);
+        }
+        return result;
     }
 
     public void clearInFlightUpload(long rootValueId) {
@@ -1802,6 +1965,20 @@ public class ValueService implements ValueServiceInterface {
 
     @Override
     public long createRootValue(long folderId, JqValue data) {
+        return createRootValue(folderId, data, null);
+    }
+
+    /**
+     * Persists a root upload value whose raw JSON payload is stored Zstd-compressed
+     * in {@code upload_payload} (keeping {@code value.data = NULL} for root rows).
+     * Callers that already hold the raw UTF-8 JSON bytes (e.g., REST upload handlers
+     * or parallel legacy fetcher workers) can pass a pre-compressed {@link UploadPayloadCodec.PreparedPayload}
+     * to avoid re-serializing and to keep compression off the DB transaction thread.
+     */
+    public long createRootValue(long folderId, JqValue data, UploadPayloadCodec.PreparedPayload preparedPayload) {
+        UploadPayloadCodec.PreparedPayload payload = preparedPayload != null
+                ? preparedPayload
+                : UploadPayloadCodec.compress(data);
         long lookupEpoch = folderUploadCacheEpoch.get();
         FolderUploadMetadata cached = folderUploadCache.get(folderId);
         if (cached != null) {
@@ -1810,8 +1987,12 @@ public class ValueService implements ValueServiceInterface {
                 rootValueId = workService.callInNewTransaction(() -> {
                     FolderEntity folderRef = em.getReference(FolderEntity.class, folderId);
                     NodeEntity rootRef = em.getReference(NodeEntity.class, cached.rootNodeId());
-                    ValueEntity newValue = new ValueEntity(folderRef, rootRef, data);
+                    ValueEntity newValue = new ValueEntity(folderRef, rootRef, null);
                     em.persist(newValue);
+                    if (payload != null) {
+                        em.persist(new UploadPayloadEntity(
+                                newValue.id, payload.codec(), payload.uncompressedSize(), payload.payload()));
+                    }
 
                     ProcessingEntity tracking = new ProcessingEntity(folderId, null, newValue.id);
                     if (cached.topLevelWorks().isEmpty()) {
@@ -1857,7 +2038,11 @@ public class ValueService implements ValueServiceInterface {
                     "SELECT f FROM folder f JOIN FETCH f.group g LEFT JOIN FETCH g.sources LEFT JOIN FETCH g.root WHERE f.id = :id",
                     FolderEntity.class
             ).setParameter("id", folderId).getSingleResult();
-            ValueEntity newValue = persistOrMerge(new ValueEntity(folder, folder.group.root, data));
+            ValueEntity newValue = persistOrMerge(new ValueEntity(folder, folder.group.root, null));
+            if (payload != null) {
+                em.persist(new UploadPayloadEntity(
+                        newValue.id, payload.codec(), payload.uncompressedSize(), payload.payload()));
+            }
 
             ProcessingEntity tracking = new ProcessingEntity(folder.id, null, newValue.id);
             tracking.persist();
@@ -2090,6 +2275,8 @@ public class ValueService implements ValueServiceInterface {
                 .setParameter("fid", folderId).executeUpdate();
         em.createNativeQuery("DELETE FROM value_edge WHERE parent_id IN (SELECT id FROM value WHERE folder_id = :fid)")
                 .setParameter("fid", folderId).executeUpdate();
+        em.createNativeQuery("DELETE FROM upload_payload WHERE value_id IN (SELECT id FROM value WHERE folder_id = :fid)")
+                .setParameter("fid", folderId).executeUpdate();
         em.createNativeQuery("DELETE FROM value WHERE folder_id = :fid")
                 .setParameter("fid", folderId).executeUpdate();
         invalidateAllSeriesOnCommit();
@@ -2112,16 +2299,25 @@ public class ValueService implements ValueServiceInterface {
      */
     @Transactional
     public JqValue getValueData(Long id) {
-        if (id != null && !inFlightEphemeralData.isEmpty()) {
-            JqValue ephemeral = inFlightEphemeralData.get(id);
-            if (ephemeral != null) {
-                return ephemeral;
+        if (id != null) {
+            if (!inFlightEphemeralData.isEmpty()) {
+                JqValue ephemeral = inFlightEphemeralData.get(id);
+                if (ephemeral != null) {
+                    return ephemeral;
+                }
+            }
+            UploadContext uploadCtx = inFlightUploads.get(id);
+            if (uploadCtx != null && uploadCtx.rootData != null) {
+                return uploadCtx.rootData;
             }
         }
         ValueEntity value = ValueEntity.findById(id);
         if (value == null) return null;
         // Access data within the transaction to initialize the lazy proxy
-        return value.data;
+        if (value.data != null) {
+            return value.data;
+        }
+        return isRootEntity(value) ? loadUploadPayload(id) : null;
     }
 
     @Transactional
@@ -3479,11 +3675,21 @@ public class ValueService implements ValueServiceInterface {
         List<Long> orderedRoots = new ArrayList<>(rangeByRoot.keySet());
         Collections.sort(orderedRoots);
         Map<Long, ValueEntity> rootsById = new HashMap<>();
+        List<Long> missingRootPayloadIds = null;
         for (ValueEntity root : em.unwrap(Session.class).findMultiple(ValueEntity.class, orderedRoots)) {
             if (root != null) {
                 rootsById.put(root.getId(), root);
+                if (root.data == null) {
+                    if (missingRootPayloadIds == null) {
+                        missingRootPayloadIds = new ArrayList<>(orderedRoots.size());
+                    }
+                    missingRootPayloadIds.add(root.getId());
+                }
             }
         }
+        Map<Long, JqValue> rootPayloads = missingRootPayloadIds != null
+                ? loadUploadPayloads(missingRootPayloadIds)
+                : Collections.emptyMap();
 
         List<JqValue> result = new ArrayList<>();
         for (int i = 0; i < orderedRoots.size(); i++) {
@@ -3492,8 +3698,9 @@ public class ValueService implements ValueServiceInterface {
             builder.put(rangeNode.name, rangeByRoot.get(rootId));
             builder.put(ROOT_FIELD, JqNumber.of(rootId));
             ValueEntity root = rootsById.get(rootId);
+            JqValue rootData = root != null && root.data != null ? root.data : rootPayloads.get(rootId);
             builder.put(UPLOADED_FIELD,
-                    JqString.of(uploadLabel(root != null ? root.data : null, i + 1)));
+                    JqString.of(uploadLabel(rootData, i + 1)));
             if (fpNode != null) {
                 JqValue fpVal = fpByRoot.get(rootId);
                 if (fpVal != null) builder.put(fpNode.name, fpVal);
@@ -4161,10 +4368,8 @@ public class ValueService implements ValueServiceInterface {
          .setParameter("rootId", rootValueId).setParameter("nodeId",nodeId)
                 .getResultStream().toList();
         CycleAvoidingContext ctx = new CycleAvoidingContext();
-        return em.unwrap(Session.class)
-                .findMultiple(ValueEntity.class, ids)
-                .stream().map(e -> toValueWithEphemeral(e, ctx))
-                .toList();
+        return toValuesWithEphemeralAndPayloads(
+                em.unwrap(Session.class).findMultiple(ValueEntity.class, ids), ctx);
     }
     /**
      * Returns detection node values that are descendants of the given root value.
@@ -4197,9 +4402,7 @@ public class ValueService implements ValueServiceInterface {
         ValueEntity root = em.find(ValueEntity.class, rootValueId);
         if (root == null) return List.of();
         CycleAvoidingContext ctx = new CycleAvoidingContext();
-        return getDescendantValues(root).stream()
-                .map(e -> toValueWithEphemeral(e, ctx))
-                .toList();
+        return toValuesWithEphemeralAndPayloads(getDescendantValues(root), ctx);
     }
 
     @SuppressWarnings("unchecked")
@@ -4371,7 +4574,7 @@ public class ValueService implements ValueServiceInterface {
     public List<Value> getNodeValues(Long nodeId){
         CycleAvoidingContext cycleContext = new CycleAvoidingContext();
         List<ValueEntity> entities = ValueEntity.find("node.id", nodeId).list();
-        return entities.stream().map(entity -> toValueWithEphemeral(entity, cycleContext)).toList();
+        return toValuesWithEphemeralAndPayloads(entities, cycleContext);
     }
 
     @Override
@@ -4388,7 +4591,7 @@ public class ValueService implements ValueServiceInterface {
         List<ValueEntity> entities = ValueEntity.find("node.id = ?1 ORDER BY id DESC", nodeId)
                 .page(0, limit)
                 .list();
-        return entities.reversed().stream().map(entity -> toValueWithEphemeral(entity, cycleContext)).toList();
+        return toValuesWithEphemeralAndPayloads(entities.reversed(), cycleContext);
     }
 
     @Override
@@ -4466,6 +4669,8 @@ public class ValueService implements ValueServiceInterface {
     private void deleteValueAndEdges(long valueId) {
         EdgeQueries.deleteParentEdges(em, "value_edge", valueId);
         EdgeQueries.deleteChildEdges(em, "value_edge", valueId);
+        em.createNativeQuery("DELETE FROM upload_payload WHERE value_id = :id")
+                .setParameter("id", valueId).executeUpdate();
         em.createNativeQuery("DELETE FROM value WHERE id = :id")
                 .setParameter("id", valueId).executeUpdate();
     }

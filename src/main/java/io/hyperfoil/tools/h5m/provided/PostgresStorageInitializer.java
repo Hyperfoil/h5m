@@ -42,10 +42,8 @@ public class PostgresStorageInitializer {
             return;
         }
         String mode = toastCompression == null ? "" : toastCompression.trim().toLowerCase(Locale.ROOT);
-        if (mode.isEmpty() || "off".equals(mode) || "none".equals(mode)) {
-            return;
-        }
         String alterSql = switch (mode) {
+            case "", "off", "none" -> null;
             case "lz4" -> "ALTER TABLE value ALTER COLUMN data SET COMPRESSION lz4";
             case "pglz" -> "ALTER TABLE value ALTER COLUMN data SET COMPRESSION pglz";
             case "default" -> "ALTER TABLE value ALTER COLUMN data SET COMPRESSION default";
@@ -54,15 +52,25 @@ public class PostgresStorageInitializer {
                 yield null;
             }
         };
-        if (alterSql == null) {
-            return;
-        }
-
         try (Connection conn = dataSource.getConnection()) {
             DatabaseMetaData meta = conn.getMetaData();
             if (!"PostgreSQL".equalsIgnoreCase(meta.getDatabaseProductName())) {
                 return;
             }
+
+            configureValueToastCompression(conn, meta, mode, alterSql);
+            configureUploadPayloadExternalStorage(conn);
+        } catch (SQLException e) {
+            Log.warnf("Could not configure PostgreSQL storage settings (%s); continuing with database defaults",
+                    e.getMessage());
+        }
+    }
+
+    private void configureValueToastCompression(Connection conn, DatabaseMetaData meta, String mode, String alterSql) {
+        if (alterSql == null) {
+            return;
+        }
+        try {
             if (meta.getDatabaseMajorVersion() < 14) {
                 Log.debugf("PostgreSQL %d.%d does not support per-column TOAST compression; skipping",
                         meta.getDatabaseMajorVersion(), meta.getDatabaseMinorVersion());
@@ -89,24 +97,61 @@ public class PostgresStorageInitializer {
                 return;
             }
 
-            try (Statement stmt = conn.createStatement()) {
-                stmt.execute(alterSql);
-                if (!conn.getAutoCommit()) {
-                    conn.commit();
-                }
-            } catch (SQLException e) {
-                if (!conn.getAutoCommit()) {
-                    try {
-                        conn.rollback();
-                    } catch (SQLException ignored) {
-                    }
-                }
-                throw e;
-            }
+            executeDdl(conn, alterSql);
             Log.infof("Configured PostgreSQL TOAST compression on value.data to %s", mode);
         } catch (SQLException e) {
             Log.warnf("Could not configure PostgreSQL TOAST compression on value.data to %s (%s); continuing with database default",
                     mode, e.getMessage());
+        }
+    }
+
+    /**
+     * Configures {@code upload_payload.payload} to {@code STORAGE EXTERNAL} so PostgreSQL
+     * skips redundant TOAST compression attempts on already Zstd-compressed upload blobs.
+     */
+    private void configureUploadPayloadExternalStorage(Connection conn) {
+        try {
+            String current = null;
+            boolean columnFound = false;
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery(
+                         "SELECT attstorage FROM pg_attribute " +
+                         "WHERE attrelid = to_regclass('upload_payload') AND attname = 'payload' AND NOT attisdropped")) {
+                if (rs.next()) {
+                    columnFound = true;
+                    current = rs.getString(1);
+                }
+            }
+            if (!columnFound) {
+                Log.debug("Table 'upload_payload' column 'payload' not found; skipping EXTERNAL storage setup");
+                return;
+            }
+            if (current != null && !current.isEmpty() && current.charAt(0) == 'e') {
+                Log.debug("PostgreSQL TOAST storage on upload_payload.payload is already EXTERNAL");
+                return;
+            }
+            executeDdl(conn, "ALTER TABLE upload_payload ALTER COLUMN payload SET STORAGE EXTERNAL");
+            Log.info("Configured PostgreSQL TOAST storage on upload_payload.payload to EXTERNAL");
+        } catch (SQLException e) {
+            Log.warnf("Could not configure PostgreSQL STORAGE EXTERNAL on upload_payload.payload (%s); continuing with database default",
+                    e.getMessage());
+        }
+    }
+
+    private static void executeDdl(Connection conn, String ddl) throws SQLException {
+        try (Statement stmt = conn.createStatement()) {
+            stmt.execute(ddl);
+            if (!conn.getAutoCommit()) {
+                conn.commit();
+            }
+        } catch (SQLException e) {
+            if (!conn.getAutoCommit()) {
+                try {
+                    conn.rollback();
+                } catch (SQLException ignored) {
+                }
+            }
+            throw e;
         }
     }
 

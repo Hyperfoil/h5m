@@ -8,6 +8,7 @@ import io.agroal.api.configuration.supplier.AgroalPropertiesReader;
 import io.hyperfoil.tools.h5m.api.Folder;
 import io.hyperfoil.tools.h5m.api.svc.ProcessingServiceInterface;
 import io.hyperfoil.tools.h5m.svc.FolderService;
+import io.hyperfoil.tools.h5m.svc.UploadPayloadCodec;
 import io.hyperfoil.tools.h5m.svc.WorkService;
 import jakarta.inject.Inject;
 
@@ -236,7 +237,8 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                         // and enables direct tape-to-bytes serialization on persist.
                         byte[] bytes = rs.getBytes("data");
                         JqValue data = JqValues.parseDocument(bytes).toLazyJqValue();
-                        inFlight.addLast(valueService.createRootValue(folder.id(), data));
+                        UploadPayloadCodec.PreparedPayload prepared = UploadPayloadCodec.compress(bytes);
+                        inFlight.addLast(valueService.createRootValue(folder.id(), data, prepared));
                         count++;
                         batchCount++;
                         if (batch > 0 && batchCount >= batch) {
@@ -291,10 +293,11 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
         long[] persistNanos = new long[1];
         long[] awaitNanos = new long[1];
         long[] mainWaitNanos = new long[1];
+        AtomicLong compressNanos = new AtomicLong();
         Deque<Long> inFlight = new ArrayDeque<>();
         Set<PreparedStatement> activeStatements = ConcurrentHashMap.newKeySet();
 
-        StageStats stats = processParallelIds(
+        StageStats stats = processParallelIdsGeneric(
                 runIds,
                 activeFetchers,
                 prefetchWindow,
@@ -339,8 +342,14 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                         }
                     }
                 },
-                bytes -> JqValues.parseDocument(bytes).toLazyJqValue(),
-                (id, parsedSupplier) -> {
+                bytes -> {
+                    JqValue data = JqValues.parseDocument(bytes).toLazyJqValue();
+                    long tComp = System.nanoTime();
+                    UploadPayloadCodec.PreparedPayload payload = UploadPayloadCodec.compress(bytes);
+                    compressNanos.addAndGet(System.nanoTime() - tComp);
+                    return new PreparedRun(data, payload);
+                },
+                (id, preparedSupplier) -> {
                     if (Thread.interrupted()) throw new InterruptedException("Import interrupted");
                     invocation.println(name + " " + id);
                     if (batch > 0 && inFlight.size() >= batch) {
@@ -356,13 +365,13 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                         }
                     }
                     long tWait = System.nanoTime();
-                    JqValue data = parsedSupplier.get();
+                    PreparedRun prepared = preparedSupplier.get();
                     mainWaitNanos[0] += System.nanoTime() - tWait;
-                    if (data == null) {
+                    if (prepared == null) {
                         return;
                     }
                     long tPersist = System.nanoTime();
-                    long rootId = valueService.createRootValue(folder.id(), data);
+                    long rootId = valueService.createRootValue(folder.id(), prepared.data(), prepared.payload());
                     persistNanos[0] += System.nanoTime() - tPersist;
                     inFlight.addLast(rootId);
                     loadedCount[0]++;
@@ -394,10 +403,11 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
         double persistSec = persistNanos[0] / 1_000_000_000.0;
         double awaitSec = awaitNanos[0] / 1_000_000_000.0;
         double fetchSec = stats.fetchNanos() / 1_000_000_000.0;
-        double parseSec = stats.parseNanos() / 1_000_000_000.0;
+        double compressSec = compressNanos.get() / 1_000_000_000.0;
+        double parseSec = Math.max(0.0, (stats.parseNanos() - compressNanos.get()) / 1_000_000_000.0);
         invocation.println(String.format(
-                "loaded %d runs in %.1fs (mainWait=%.1fs persist=%.1fs await=%.1fs | workers fetch=%.1fs parse=%.1fs, fetchers=%d)",
-                count, totalSec, waitSec, persistSec, awaitSec, fetchSec, parseSec, activeFetchers));
+                "loaded %d runs in %.1fs (mainWait=%.1fs persist=%.1fs await=%.1fs | workers fetch=%.1fs parse=%.1fs compress=%.1fs, fetchers=%d)",
+                count, totalSec, waitSec, persistSec, awaitSec, fetchSec, parseSec, compressSec, activeFetchers));
         return count;
     }
 
@@ -473,9 +483,27 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
         T get() throws Exception;
     }
 
+    record PreparedRun(JqValue data, UploadPayloadCodec.PreparedPayload payload) {}
+
     @FunctionalInterface
     interface ParsedRunConsumer {
         void accept(long id, CheckedSupplier<JqValue> parsed) throws Exception;
+    }
+
+    @FunctionalInterface
+    interface GenericRunConsumer<T> {
+        void accept(long id, CheckedSupplier<T> parsed) throws Exception;
+    }
+
+    static StageStats processParallelIds(long[] runIds,
+                                         int fetcherCount,
+                                         int prefetchWindow,
+                                         RunFetcherFactory fetcherFactory,
+                                         Runnable cancelActive,
+                                         Function<byte[], JqValue> parser,
+                                         ParsedRunConsumer consumer) throws Exception {
+        return processParallelIdsGeneric(
+                runIds, fetcherCount, prefetchWindow, fetcherFactory, cancelActive, parser, consumer::accept);
     }
 
     /**
@@ -484,13 +512,13 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
      * {@code prefetchWindow}, while delivering parsed results to {@code consumer}
      * on the calling thread in strict {@code runIds} index order.
      */
-    static StageStats processParallelIds(long[] runIds,
-                                         int fetcherCount,
-                                         int prefetchWindow,
-                                         RunFetcherFactory fetcherFactory,
-                                         Runnable cancelActive,
-                                         Function<byte[], JqValue> parser,
-                                         ParsedRunConsumer consumer) throws Exception {
+    static <T> StageStats processParallelIdsGeneric(long[] runIds,
+                                                    int fetcherCount,
+                                                    int prefetchWindow,
+                                                    RunFetcherFactory fetcherFactory,
+                                                    Runnable cancelActive,
+                                                    Function<byte[], T> parser,
+                                                    GenericRunConsumer<T> consumer) throws Exception {
         if (fetcherCount < 1) {
             throw new IllegalArgumentException("fetcherCount must be >= 1");
         }
@@ -509,7 +537,7 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
         AtomicInteger remainingWorkers = new AtomicInteger(workersCount);
         AtomicLong fetchNanos = new AtomicLong();
         AtomicLong parseNanos = new AtomicLong();
-        ConcurrentHashMap<Integer, CompletableFuture<JqValue>> slots = new ConcurrentHashMap<>();
+        ConcurrentHashMap<Integer, CompletableFuture<T>> slots = new ConcurrentHashMap<>();
 
         List<Thread> workers = new ArrayList<>(workersCount);
         for (int w = 0; w < workersCount; w++) {
@@ -523,7 +551,7 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                             permits.release();
                             break;
                         }
-                        CompletableFuture<JqValue> slot = slots.computeIfAbsent(idx, _ -> new CompletableFuture<>());
+                        CompletableFuture<T> slot = slots.computeIfAbsent(idx, _ -> new CompletableFuture<>());
                         try {
                             long tFetch = System.nanoTime();
                             byte[] bytes = fetcher.fetch(runIds[idx]);
@@ -532,7 +560,7 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
                                 slot.completeExceptionally(new CancellationException("Import cancelled"));
                                 break;
                             }
-                            JqValue parsed = null;
+                            T parsed = null;
                             if (bytes != null) {
                                 long tParse = System.nanoTime();
                                 parsed = parser.apply(bytes);
@@ -576,7 +604,7 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
         boolean completedNormally = false;
         try {
             for (int idx = 0; idx < runIds.length; idx++) {
-                CompletableFuture<JqValue> slot = slots.computeIfAbsent(idx, _ -> new CompletableFuture<>());
+                CompletableFuture<T> slot = slots.computeIfAbsent(idx, _ -> new CompletableFuture<>());
                 // Re-check workerError AFTER publishing slot in `slots` so a concurrent
                 // worker failure cannot slip between failAllSlots() and slot insertion.
                 rethrowIfFailed(workerError.get());
@@ -621,13 +649,13 @@ public class LoadLegacyRuns implements Command<H5mCommandInvocation> {
         }
     }
 
-    private static void failAllSlots(ConcurrentHashMap<Integer, CompletableFuture<JqValue>> slots, Throwable err) {
-        for (CompletableFuture<JqValue> f : slots.values()) {
+    private static <T> void failAllSlots(ConcurrentHashMap<Integer, CompletableFuture<T>> slots, Throwable err) {
+        for (CompletableFuture<T> f : slots.values()) {
             f.completeExceptionally(err);
         }
     }
 
-    private static JqValue awaitFuture(Future<JqValue> future) throws Exception {
+    private static <T> T awaitFuture(Future<T> future) throws Exception {
         try {
             return future.get();
         } catch (ExecutionException e) {

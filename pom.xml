@@ -58,6 +58,7 @@
         <lib.aesh>3.19.2</lib.aesh>
 
         <!-- dependencies -->
+        <lib.aircompressor>3.18</lib.aircompressor>
         <lib.antlr>4.13.2</lib.antlr>
         <lib.jdbi>3.41.3</lib.jdbi>
         <lib.jhunter>0.1.0</lib.jhunter>
@@ -108,6 +109,11 @@
         </dependencies>
     </dependencyManagement>
     <dependencies>
+        <dependency>
+            <groupId>io.airlift</groupId>
+            <artifactId>aircompressor-v3</artifactId>
+            <version>${lib.aircompressor}</version>
+        </dependency>
         <dependency>
             <groupId>io.hyperfoil.tools</groupId>
             <artifactId>jhunter-core</artifactId>
