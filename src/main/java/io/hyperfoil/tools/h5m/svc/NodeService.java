@@ -735,8 +735,12 @@ public class NodeService implements NodeServiceInterface {
                             continue;
                         }
                         //find previous rd before the current domainValue
+                        // When series caching is eligible (during Work), always go through the
+                        // cache-backed lookup so an empty CachedDetectionGroup is installed early
+                        // (0.05ms hasAnyValue check) and future detections write through in-memory
+                        // without a late cold-miss recursive CTE on a large value table.
                         HashedLists<JqValue, ValueService.GroupRangeValue> detectionsRangeDomains =
-                                (relDiff.id != null && valueService.hasAnyValueForNode(relDiff.id))
+                                (relDiff.id != null && (valueService.isSeriesCacheEligible() || valueService.hasAnyValueForNode(relDiff.id)))
                                         ? valueService.getRangeValueForDistinctDomainValuesCached(
                                                 relDiff.id,
                                                 relDiff.getDomainNode().id,

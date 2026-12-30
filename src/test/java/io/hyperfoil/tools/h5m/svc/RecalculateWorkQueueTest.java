@@ -1122,6 +1122,48 @@ public class RecalculateWorkQueueTest {
                 assertEquals("e", rs.getString(1),
                         "PostgresStorageInitializer should configure EXTERNAL ('e') storage on upload_payload.payload");
             }
+            try (var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery(
+                         "SELECT attname FROM pg_attribute " +
+                         "WHERE attrelid = to_regclass('value') AND attnum > 0 AND NOT attisdropped")) {
+                List<String> cols = new ArrayList<>();
+                while (rs.next()) {
+                    cols.add(rs.getString(1));
+                }
+                assertTrue(cols.contains("root_id"), "value table must have root_id column, found: " + cols);
+                assertFalse(cols.contains("last_updated"), "value table must not have redundant last_updated column, found: " + cols);
+            }
+            try (var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery(
+                         "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'value'")) {
+                Map<String, String> valueIndexes = new java.util.HashMap<>();
+                while (rs.next()) {
+                    valueIndexes.put(rs.getString(1), rs.getString(2));
+                }
+                assertTrue(valueIndexes.containsKey("idx_value_node_root"),
+                        "value table must have idx_value_node_root, found: " + valueIndexes.keySet());
+                assertTrue(valueIndexes.containsKey("idx_value_root_node"),
+                        "value table must have idx_value_root_node, found: " + valueIndexes.keySet());
+                assertTrue(valueIndexes.containsKey("idx_value_folder_id"),
+                        "value table must have idx_value_folder_id, found: " + valueIndexes.keySet());
+                assertTrue(valueIndexes.get("idx_value_folder_id").toUpperCase(java.util.Locale.ROOT)
+                                .contains("WHERE (FOLDER_ID IS NOT NULL)"),
+                        "idx_value_folder_id must be a partial index, def=" + valueIndexes.get("idx_value_folder_id"));
+            }
+            try (var stmt = conn.createStatement();
+                 var rs = stmt.executeQuery(
+                         "SELECT indexname, indexdef FROM pg_indexes WHERE tablename = 'value_edge'")) {
+                Map<String, String> edgeIndexes = new java.util.HashMap<>();
+                while (rs.next()) {
+                    edgeIndexes.put(rs.getString(1), rs.getString(2));
+                }
+                assertEquals(2, edgeIndexes.size(),
+                        "value_edge should have only PK + unique idx_value_edge_parent (2 indexes), found: " + edgeIndexes);
+                assertTrue(edgeIndexes.containsKey("idx_value_edge_parent"),
+                        "value_edge must have idx_value_edge_parent, found: " + edgeIndexes.keySet());
+                assertTrue(edgeIndexes.get("idx_value_edge_parent").toUpperCase(java.util.Locale.ROOT).contains("UNIQUE INDEX"),
+                        "idx_value_edge_parent must be unique, def=" + edgeIndexes.get("idx_value_edge_parent"));
+            }
         }
     }
 
@@ -1372,6 +1414,210 @@ public class RecalculateWorkQueueTest {
             }
         } finally {
             stats.setStatisticsEnabled(prevStats);
+        }
+    }
+
+    @Test
+    public void rootIdDenormalizationAndNoDomainFingerprintCacheEliminateCtes() throws Exception {
+        String testName = StackWalker.getInstance()
+                .walk(s -> s.skip(0).findFirst())
+                .get()
+                .getMethodName();
+        tm.begin();
+        long folderId = folderService.create(testName).id();
+        FolderEntity folder = folderService.read(folderId);
+        NodeEntity rootNode = folder.group.root;
+
+        NodeEntity dataset = new JqNode("dataset", ".ds", rootNode);
+        dataset.group = folder.group;
+        dataset.persist();
+        NodeEntity rangeNode = new JqNode("metric", ".metric", dataset);
+        rangeNode.group = folder.group;
+        rangeNode.persist();
+        NodeEntity envNode = new JqNode("env", ".env", dataset);
+        envNode.group = folder.group;
+        envNode.persist();
+        io.hyperfoil.tools.h5m.entity.node.FingerprintNode fpNode =
+                new io.hyperfoil.tools.h5m.entity.node.FingerprintNode("fp", "", List.of(envNode));
+        fpNode.group = folder.group;
+        fpNode.persist();
+
+        // No-domain RelativeDifference grouped by dataset (same shape as legacy Horreum test 148)
+        io.hyperfoil.tools.h5m.entity.node.RelativeDifference rdDataset =
+                new io.hyperfoil.tools.h5m.entity.node.RelativeDifference("rd_dataset", "");
+        rdDataset.group = folder.group;
+        rdDataset.setWindow(1);
+        rdDataset.setMinPrevious(2);
+        rdDataset.setThreshold(0.2);
+        rdDataset.setNodes(fpNode, dataset, rangeNode, null);
+        rdDataset.persist();
+
+        // No-domain RelativeDifference grouped by root
+        io.hyperfoil.tools.h5m.entity.node.RelativeDifference rdRoot =
+                new io.hyperfoil.tools.h5m.entity.node.RelativeDifference("rd_root", "");
+        rdRoot.group = folder.group;
+        rdRoot.setWindow(1);
+        rdRoot.setMinPrevious(2);
+        rdRoot.setThreshold(0.2);
+        rdRoot.setNodes(fpNode, rootNode, rangeNode, null);
+        rdRoot.persist();
+        tm.commit();
+
+        Runnable drainQueue = () -> {
+            while (!workService.getQueue().isEmpty()) {
+                Runnable todo = workService.getQueue().poll();
+                assertInstanceOf(Work.class, todo);
+                workService.execute((Work) todo);
+            }
+        };
+
+        long r1 = valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"metric\":10,\"env\":\"prod\"}}"));
+        drainQueue.run();
+        long r2 = valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"metric\":10,\"env\":\"prod\"}}"));
+        drainQueue.run();
+        long r3 = valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"metric\":500,\"env\":\"prod\"}}"));
+        drainQueue.run();
+
+        assertEquals(1, valueService.getNodeValues(rdDataset.id).size(),
+                "No-domain dataset-grouped RD should detect spike on 3rd upload");
+        assertEquals(1, valueService.getNodeValues(rdRoot.id).size(),
+                "No-domain root-grouped RD should detect spike on 3rd upload");
+
+        // 1) Verify root_id is NULL on roots and exact upload root ID on all derived rows
+        tm.begin();
+        try {
+            Number nonNullRoots = (Number) em.createNativeQuery(
+                    "SELECT COUNT(*) FROM value WHERE id IN (:ids) AND root_id IS NOT NULL")
+                    .setParameter("ids", List.of(r1, r2, r3))
+                    .getSingleResult();
+            assertEquals(0L, nonNullRoots.longValue(), "Root values must have root_id = NULL");
+
+            Number derivedCount = (Number) em.createNativeQuery(
+                    "SELECT COUNT(*) FROM value WHERE root_id IN (:ids)")
+                    .setParameter("ids", List.of(r1, r2, r3))
+                    .getSingleResult();
+            assertTrue(derivedCount.longValue() >= 14L,
+                    "All derived values (dataset, metric, env, fp, rd) must carry root_id, got " + derivedCount);
+
+            List<Long> derivedNodeIds = List.of(dataset.id, rangeNode.id, envNode.id, fpNode.id, rdDataset.id, rdRoot.id);
+            Number missingRootId = (Number) em.createNativeQuery(
+                    "SELECT COUNT(*) FROM value WHERE node_id IN (:nodeIds) AND root_id IS NULL")
+                    .setParameter("nodeIds", derivedNodeIds)
+                    .getSingleResult();
+            assertEquals(0L, missingRootId.longValue(), "No derived value in this folder may have NULL root_id");
+            tm.commit();
+        } catch (Throwable t) {
+            if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+            throw t;
+        }
+
+        // 2) Verify chart alignment & rootIdsForValues fast paths (root_id based, 0 recursive CTEs)
+        List<JqValue> aligned = valueService.getAlignedValues(rangeNode.id, folderId, fpNode.id);
+        assertEquals(3, aligned.size(), "getAlignedValues must align all 3 uploads via root_id");
+        assertEquals(10.0, aligned.get(0).getField("metric").asDouble(0), 0.01);
+        assertEquals(10.0, aligned.get(1).getField("metric").asDouble(0), 0.01);
+        assertEquals(500.0, aligned.get(2).getField("metric").asDouble(0), 0.01);
+
+        List<Value> rdValues = valueService.getNodeValues(rdDataset.id);
+        Map<Long, Long> resolvedRoots = valueService.rootIdsForValues(List.of(rdValues.getFirst().id(), r1));
+        assertEquals(r3, resolvedRoots.get(rdValues.getFirst().id()), "rd detection must map to upload r3");
+        assertEquals(r1, resolvedRoots.get(r1), "root value must map to itself");
+
+        // 3) Verify no-domain findMatchingFingerprint cache hits (0 SQL) + write-through on upload 4
+        Statistics stats = em.getEntityManagerFactory().unwrap(SessionFactory.class).getStatistics();
+        boolean prevStats = stats.isStatisticsEnabled();
+        stats.setStatisticsEnabled(true);
+        long r4;
+        try {
+            ValueEntity sampleFp;
+            tm.begin();
+            try {
+                ValueEntity root3 = valueService.byId(r3);
+                sampleFp = valueService.getDescendantValues(root3, fpNode).getFirst();
+                List<ValueEntity> rootAnc = valueService.getAncestor(sampleFp, rootNode);
+                assertEquals(1, rootAnc.size());
+                assertEquals(r3, rootAnc.getFirst().id, "getAncestor(fp, rootNode) must resolve r3 via root_id");
+
+                stats.clear();
+                valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
+                try {
+                    List<ValueEntity> datasetCached = valueService.findMatchingFingerprint(
+                            rangeNode, dataset, sampleFp, null, null, null, 3, 0, true);
+                    List<ValueEntity> rootCached = valueService.findMatchingFingerprint(
+                            rangeNode, rootNode, sampleFp, null, null, null, 3, 0, true);
+                    assertEquals(List.of(10L, 10L, 500L),
+                            datasetCached.stream().map(v -> v.data.longValue()).toList());
+                    assertEquals(List.of(10L, 10L, 500L),
+                            rootCached.stream().map(v -> v.data.longValue()).toList());
+                    assertEquals(0, stats.getPrepareStatementCount(),
+                            "Warm no-domain findMatchingFingerprint cache hits must execute zero SQL statements");
+                } finally {
+                    valueService.endWorkSeriesScope();
+                }
+                tm.commit();
+            } catch (Throwable t) {
+                if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+                throw t;
+            }
+
+            // Upload 4 writes through incrementally -> next warm lookup sees 777 with ZERO SQL
+            r4 = valueService.createRootValue(folderId, JqValues.parse("{\"ds\":{\"metric\":777,\"env\":\"prod\"}}"));
+            drainQueue.run();
+            assertTrue(r4 > r3);
+
+            tm.begin();
+            try {
+                ValueEntity fpEntity = valueService.byId(sampleFp.id);
+                stats.clear();
+                valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
+                try {
+                    List<ValueEntity> datasetAfter4 = valueService.findMatchingFingerprint(
+                            rangeNode, dataset, fpEntity, null, null, null, 3, 0, true);
+                    List<ValueEntity> rootAfter4 = valueService.findMatchingFingerprint(
+                            rangeNode, rootNode, fpEntity, null, null, null, 3, 0, true);
+                    assertEquals(List.of(10L, 500L, 777L),
+                            datasetAfter4.stream().map(v -> v.data.longValue()).toList(),
+                            "Write-through must immediately expose upload 4 in dataset-grouped no-domain cache");
+                    assertEquals(List.of(10L, 500L, 777L),
+                            rootAfter4.stream().map(v -> v.data.longValue()).toList(),
+                            "Write-through must immediately expose upload 4 in root-grouped no-domain cache");
+                    assertEquals(0, stats.getPrepareStatementCount(),
+                            "Post-write-through no-domain cache hit must execute zero SQL statements");
+                } finally {
+                    valueService.endWorkSeriesScope();
+                }
+                tm.commit();
+            } catch (Throwable t) {
+                if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+                throw t;
+            }
+        } finally {
+            stats.setStatisticsEnabled(prevStats);
+        }
+
+        // 4) Deleting folder must remove BOTH root rows AND derived rows (folder_id IS NULL) and all edges
+        List<Long> allFolderNodeIds = List.of(rootNode.id, dataset.id, rangeNode.id, envNode.id, fpNode.id, rdDataset.id, rdRoot.id);
+        List<Long> uploadIds = List.of(r1, r2, r3, r4);
+        folderService.delete(folderId);
+        tm.begin();
+        try {
+            Number remainingValues = (Number) em.createNativeQuery(
+                    "SELECT COUNT(*) FROM value WHERE node_id IN (:nodeIds) OR root_id IN (:uploadIds) OR id IN (:uploadIds)")
+                    .setParameter("nodeIds", allFolderNodeIds)
+                    .setParameter("uploadIds", uploadIds)
+                    .getSingleResult();
+            Number remainingEdges = (Number) em.createNativeQuery(
+                    "SELECT COUNT(*) FROM value_edge WHERE parent_id IN (:uploadIds) OR child_id IN (:uploadIds)")
+                    .setParameter("uploadIds", uploadIds)
+                    .getSingleResult();
+            assertEquals(0L, remainingValues.longValue(),
+                    "deleteForFolder must clean up derived rows via root_id as well as folder-owned rows");
+            assertEquals(0L, remainingEdges.longValue(),
+                    "deleteForFolder must leave zero orphaned value_edge rows");
+            tm.commit();
+        } catch (Throwable t) {
+            if (tm.getStatus() != Status.STATUS_NO_TRANSACTION) tm.rollback();
+            throw t;
         }
     }
 }

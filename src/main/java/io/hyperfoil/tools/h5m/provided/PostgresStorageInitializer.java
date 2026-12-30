@@ -39,6 +39,7 @@ public class PostgresStorageInitializer {
 
     void onStart(@Observes @Priority(1) StartupEvent ev) {
         if (db.isSQLite()) {
+            configureSqlitePartialFolderIndex();
             return;
         }
         String mode = toastCompression == null ? "" : toastCompression.trim().toLowerCase(Locale.ROOT);
@@ -60,6 +61,7 @@ public class PostgresStorageInitializer {
 
             configureValueToastCompression(conn, meta, mode, alterSql);
             configureUploadPayloadExternalStorage(conn);
+            configurePostgresPartialFolderIndex(conn);
         } catch (SQLException e) {
             Log.warnf("Could not configure PostgreSQL storage settings (%s); continuing with database defaults",
                     e.getMessage());
@@ -135,6 +137,64 @@ public class PostgresStorageInitializer {
         } catch (SQLException e) {
             Log.warnf("Could not configure PostgreSQL STORAGE EXTERNAL on upload_payload.payload (%s); continuing with database default",
                     e.getMessage());
+        }
+    }
+
+    /**
+     * Ensures {@code idx_value_folder_id} is a partial index ({@code WHERE folder_id IS NOT NULL}).
+     * Over 98% of {@code value} rows are derived values with {@code folder_id IS NULL}, so a partial
+     * index eliminates nearly all index maintenance overhead while keeping folder lookups and deletes fast.
+     */
+    private void configurePostgresPartialFolderIndex(Connection conn) {
+        try {
+            boolean tableExists = false;
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery("SELECT to_regclass('value')")) {
+                if (rs.next()) {
+                    tableExists = rs.getObject(1) != null;
+                }
+            }
+            if (!tableExists) {
+                return;
+            }
+            String existingDef = null;
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery(
+                         "SELECT indexdef FROM pg_indexes " +
+                         "WHERE schemaname = current_schema() AND tablename = 'value' AND indexname = 'idx_value_folder_id'")) {
+                if (rs.next()) {
+                    existingDef = rs.getString(1);
+                }
+            }
+            if (existingDef != null) {
+                if (existingDef.toUpperCase(Locale.ROOT).contains("WHERE (FOLDER_ID IS NOT NULL)")
+                        || existingDef.toUpperCase(Locale.ROOT).contains("WHERE FOLDER_ID IS NOT NULL")) {
+                    Log.debug("PostgreSQL partial index idx_value_folder_id is already configured");
+                    return;
+                }
+                executeDdl(conn, "DROP INDEX IF EXISTS idx_value_folder_id");
+            }
+            executeDdl(conn, "CREATE INDEX IF NOT EXISTS idx_value_folder_id ON value (folder_id) WHERE folder_id IS NOT NULL");
+            Log.info("Configured PostgreSQL partial index idx_value_folder_id (WHERE folder_id IS NOT NULL)");
+        } catch (SQLException e) {
+            Log.warnf("Could not configure partial index idx_value_folder_id on value (%s)", e.getMessage());
+        }
+    }
+
+    private void configureSqlitePartialFolderIndex() {
+        try (Connection conn = dataSource.getConnection()) {
+            boolean tableExists = false;
+            try (Statement stmt = conn.createStatement();
+                 ResultSet rs = stmt.executeQuery(
+                         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'value'")) {
+                tableExists = rs.next();
+            }
+            if (!tableExists) {
+                return;
+            }
+            executeDdl(conn, "CREATE INDEX IF NOT EXISTS idx_value_folder_id ON value (folder_id) WHERE folder_id IS NOT NULL");
+        } catch (SQLException e) {
+            Log.warnf("Could not configure SQLite partial index idx_value_folder_id on value (%s)", e.getMessage());
         }
     }
 

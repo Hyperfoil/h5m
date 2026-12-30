@@ -683,6 +683,18 @@ public class WorkService implements WorkServiceInterface {
                             sIds[j] = v.sources.get(j).getId();
                         }
                         srcIdsArr[i] = sIds;
+                        if (v.rootId == null) {
+                            ValueEntity firstSrc = v.sources.getFirst();
+                            if (firstSrc != null) {
+                                if (firstSrc.rootId != null) {
+                                    v.rootId = firstSrc.rootId;
+                                } else if (firstSrc.id != null && uploadCtx.byValueId.containsKey(firstSrc.id)) {
+                                    v.rootId = uploadCtx.rootValueId;
+                                } else {
+                                    v.rootId = valueService.resolveRootIdForSource(firstSrc);
+                                }
+                            }
+                        }
                     } else {
                         srcIdsArr[i] = new long[0];
                     }
@@ -697,12 +709,15 @@ public class WorkService implements WorkServiceInterface {
                 for (int i = 0; i < count; i++) {
                     ValueEntity v = toPersist.get(i);
                     delta.newValues.add(new ValueService.InFlightValue(
-                            v.id, v.idx, nodeIdsArr[i], realData[i], srcIdsArr[i], ephArr[i]));
+                            v.id, v.idx, nodeIdsArr[i], v.rootId, v.getCreatedAt(), realData[i], srcIdsArr[i], ephArr[i]));
                 }
             } else {
                 for (ValueEntity v : toPersist) {
                     if (v.node != null && v.node.getId() != null) {
                         delta.invalidatedSeriesNodeIds.add(v.node.getId());
+                    }
+                    if (v.rootId == null && v.sources != null && !v.sources.isEmpty()) {
+                        v.rootId = valueService.resolveRootIdForSource(v.sources.getFirst());
                     }
                 }
                 valueService.createAllForWork(toPersist);

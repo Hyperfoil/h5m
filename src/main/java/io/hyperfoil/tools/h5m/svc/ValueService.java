@@ -42,6 +42,9 @@ import java.io.*;
 import java.security.DigestOutputStream;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -132,16 +135,12 @@ public class ValueService implements ValueServiceInterface {
         invalidateAllSeriesOnCommit();
     }
 
-    // ---- Write-through RD series cache (for Call 1: historical range values by domain) ----
-    // Caches the committed domain-ordered series for (rangeNode, domainNode, fpNode, fpValue, groupNode).
-    // Populated lazily on first cache-eligible RD lookup (via the same adaptive SQL query) and
-    // updated incrementally post-commit from UploadContext as new uploads commit, turning O(N)
-    // historical graph traversals per upload into O(log N + W) in-memory TreeMap window slices.
-    private static final int SERIES_CACHE_MAX_ENTRIES = 4096;
+    // ---- Write-through RD series cache (unified for Call 1 range & Call 2 detection queries) ----
+    // Caches all committed domain-ordered series for (rangeNode, domainNode, fpNode, groupNode)
+    // across all fingerprints in one raw-BYTEA load, then updates incrementally post-commit from
+    // UploadContext as new uploads commit — turning O(N) historical graph traversals per upload
+    // (including brand-new fingerprints appearing late in a run) into O(log N + W) TreeMap slices.
     private static final int SERIES_CACHE_MAX_TOTAL_POINTS = 500_000;
-
-    private record SeriesKey(long rangeNodeId, long domainNodeId, long fingerprintNodeId,
-                             JqValue fingerprintValue, long groupNodeId) {}
 
     private record SeriesEntryId(long groupId, long domainId, long rangeId) {}
 
@@ -230,49 +229,124 @@ public class ValueService implements ValueServiceInterface {
     }
 
     private static final int NODE_HAS_VALUE_CACHE_MAX_ENTRIES = 16384;
-    private static final int DETECTION_GROUP_CACHE_MAX_ENTRIES = 1024;
+    private static final int DETECTION_GROUP_CACHE_MAX_ENTRIES = 2048;
+    private static final int NO_DOMAIN_FP_GROUP_CACHE_MAX_ENTRIES = 1024;
+    private static final int NO_DOMAIN_FP_CACHE_MAX_TOTAL_POINTS = 500_000;
     private static final long SINGLE_FLIGHT_WAIT_SECONDS = 10L;
 
-    private record DetectionSeriesGroupKey(
-            long rangeNodeId, long domainNodeId, long fingerprintNodeId, long groupNodeId) {}
+    private record NoDomainFpGroupKey(long rangeNodeId, long groupNodeId, long fingerprintNodeId) {}
 
-    private static final class CachedDetectionGroup {
-        final ConcurrentHashMap<JqValue, CachedSeries> byFingerprint = new ConcurrentHashMap<>();
-
-        boolean addIfAbsent(JqValue fingerprint, JqValue domain, GroupRangeValue value) {
-            if (fingerprint == null || domain == null || value == null) {
-                return false;
+    private record OrderedValueEntry(LocalDateTime createdAt, long id, Long rootId, JqValue data)
+            implements Comparable<OrderedValueEntry> {
+        @Override
+        public int compareTo(OrderedValueEntry o) {
+            int cmp;
+            if (this.createdAt == null && o.createdAt == null) {
+                cmp = 0;
+            } else if (this.createdAt == null) {
+                cmp = -1;
+            } else if (o.createdAt == null) {
+                cmp = 1;
+            } else {
+                cmp = this.createdAt.compareTo(o.createdAt);
             }
-            return byFingerprint.computeIfAbsent(fingerprint, _ -> new CachedSeries())
-                    .addIfAbsent(domain, value);
-        }
-
-        HashedLists<JqValue, GroupRangeValue> sliceRange(JqValue fingerprint, JqValue minDomain, JqValue maxDomain) {
-            CachedSeries series = byFingerprint.get(fingerprint);
-            return series != null ? series.sliceRange(minDomain, maxDomain) : new HashedLists<>();
+            return cmp != 0 ? cmp : Long.compare(this.id, o.id);
         }
     }
 
-    private static final class PendingSeriesLoad {
-        final CompletableFuture<CachedSeries> future = new CompletableFuture<>();
-        final List<Map.Entry<JqValue, GroupRangeValue>> bufferedAdditions = new ArrayList<>();
-        CachedSeries installedTarget;
+    private static final class CachedNoDomainFpSeries {
+        final TreeSet<OrderedValueEntry> ordered = new TreeSet<>();
+        final Set<Long> seenIds = new HashSet<>();
 
-        void bufferOrApply(JqValue domain, GroupRangeValue value) {
+        synchronized boolean addIfAbsent(LocalDateTime createdAt, long valueId, Long rootId, JqValue data) {
+            if (!seenIds.add(valueId)) {
+                return false;
+            }
+            ordered.add(new OrderedValueEntry(createdAt, valueId, rootId, data));
+            return true;
+        }
+
+        synchronized int size() {
+            return seenIds.size();
+        }
+
+        synchronized List<OrderedValueEntry> sliceEntries(int limit, int offset, boolean preceedingValues) {
+            if (ordered.isEmpty()) {
+                return List.of();
+            }
+            int skip = Math.max(0, offset);
+            if (skip >= ordered.size()) {
+                return List.of();
+            }
+            int max = limit > 0 ? limit : ordered.size() - skip;
+            Iterable<OrderedValueEntry> iter = preceedingValues ? ordered.descendingSet() : ordered;
+            List<OrderedValueEntry> result = new ArrayList<>(Math.min(max, ordered.size() - skip));
+            int skipped = 0;
+            for (OrderedValueEntry ref : iter) {
+                if (skipped < skip) {
+                    skipped++;
+                    continue;
+                }
+                result.add(ref);
+                if (result.size() >= max) {
+                    break;
+                }
+            }
+            if (preceedingValues) {
+                Collections.reverse(result);
+            }
+            return result;
+        }
+    }
+
+    private static final class CachedNoDomainFpGroup {
+        final ConcurrentHashMap<JqValue, CachedNoDomainFpSeries> byFingerprint = new ConcurrentHashMap<>();
+        final AtomicInteger pointCount = new AtomicInteger(0);
+
+        boolean addIfAbsent(JqValue fingerprint, LocalDateTime createdAt, long valueId, Long rootId, JqValue data) {
+            if (fingerprint == null) {
+                return false;
+            }
+            boolean added = byFingerprint.computeIfAbsent(fingerprint, _ -> new CachedNoDomainFpSeries())
+                    .addIfAbsent(createdAt, valueId, rootId, data);
+            if (added) {
+                pointCount.incrementAndGet();
+            }
+            return added;
+        }
+
+        int size() {
+            return pointCount.get();
+        }
+
+        List<OrderedValueEntry> sliceEntries(JqValue fingerprint, int limit, int offset, boolean preceedingValues) {
+            CachedNoDomainFpSeries series = byFingerprint.get(fingerprint);
+            return series != null ? series.sliceEntries(limit, offset, preceedingValues) : List.of();
+        }
+    }
+
+    private record NoDomainFpAddition(JqValue fingerprint, LocalDateTime createdAt, long valueId, Long rootId, JqValue data) {}
+
+    private static final class PendingNoDomainFpGroupLoad {
+        final CompletableFuture<CachedNoDomainFpGroup> future = new CompletableFuture<>();
+        final List<NoDomainFpAddition> bufferedAdditions = new ArrayList<>();
+        CachedNoDomainFpGroup installedTarget;
+
+        void bufferOrApply(JqValue fingerprint, LocalDateTime createdAt, long valueId, Long rootId, JqValue data) {
             synchronized (this) {
                 if (installedTarget != null) {
-                    installedTarget.addIfAbsent(domain, value);
+                    installedTarget.addIfAbsent(fingerprint, createdAt, valueId, rootId, data);
                 } else {
-                    bufferedAdditions.add(Map.entry(domain, value));
+                    bufferedAdditions.add(new NoDomainFpAddition(fingerprint, createdAt, valueId, rootId, data));
                 }
             }
         }
 
-        int applyBufferedAndBind(CachedSeries target, boolean bindTarget) {
+        int applyBufferedAndBind(CachedNoDomainFpGroup target, boolean bindTarget) {
             int added = 0;
             synchronized (this) {
-                for (Map.Entry<JqValue, GroupRangeValue> e : bufferedAdditions) {
-                    if (target.addIfAbsent(e.getKey(), e.getValue())) {
+                for (NoDomainFpAddition a : bufferedAdditions) {
+                    if (target.addIfAbsent(a.fingerprint(), a.createdAt(), a.valueId(), a.rootId(), a.data())) {
                         added++;
                     }
                 }
@@ -282,6 +356,40 @@ public class ValueService implements ValueServiceInterface {
                 }
             }
             return added;
+        }
+    }
+
+    private record DetectionSeriesGroupKey(
+            long rangeNodeId, long domainNodeId, long fingerprintNodeId, long groupNodeId) {}
+
+    private static final class CachedDetectionGroup {
+        final ConcurrentHashMap<JqValue, CachedSeries> byFingerprint = new ConcurrentHashMap<>();
+        final AtomicInteger pointCount = new AtomicInteger(0);
+
+        boolean addIfAbsent(JqValue fingerprint, JqValue domain, GroupRangeValue value) {
+            if (fingerprint == null || domain == null || value == null) {
+                return false;
+            }
+            boolean added = byFingerprint.computeIfAbsent(fingerprint, _ -> new CachedSeries())
+                    .addIfAbsent(domain, value);
+            if (added) {
+                pointCount.incrementAndGet();
+            }
+            return added;
+        }
+
+        int size() {
+            return pointCount.get();
+        }
+
+        HashedLists<JqValue, GroupRangeValue> slice(JqValue fingerprint, JqValue domainValue, int before, int after) {
+            CachedSeries series = byFingerprint.get(fingerprint);
+            return series != null ? series.slice(domainValue, before, after) : new HashedLists<>();
+        }
+
+        HashedLists<JqValue, GroupRangeValue> sliceRange(JqValue fingerprint, JqValue minDomain, JqValue maxDomain) {
+            CachedSeries series = byFingerprint.get(fingerprint);
+            return series != null ? series.sliceRange(minDomain, maxDomain) : new HashedLists<>();
         }
     }
 
@@ -317,17 +425,17 @@ public class ValueService implements ValueServiceInterface {
 
     private record WorkExecutionScope(long startCommitCounter, UploadContext uploadCtx) {}
 
-    private final ConcurrentHashMap<SeriesKey, CachedSeries> seriesCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<Long, Boolean> nodeHasAnyValueCache = new ConcurrentHashMap<>();
-    private final Map<Long, Set<SeriesKey>> seriesKeysByNodeId = new HashMap<>();
-    private final LinkedHashSet<SeriesKey> seriesInsertionOrder = new LinkedHashSet<>();
-    private final Map<SeriesKey, PendingSeriesLoad> pendingSeriesLoads = new HashMap<>();
-    private final Map<Long, Set<SeriesKey>> pendingSeriesKeysByNodeId = new HashMap<>();
     private final ConcurrentHashMap<DetectionSeriesGroupKey, CachedDetectionGroup> detectionGroupCache = new ConcurrentHashMap<>();
     private final Map<Long, Set<DetectionSeriesGroupKey>> detectionGroupKeysByNodeId = new HashMap<>();
     private final LinkedHashSet<DetectionSeriesGroupKey> detectionGroupInsertionOrder = new LinkedHashSet<>();
     private final Map<DetectionSeriesGroupKey, PendingDetectionGroupLoad> pendingDetectionGroupLoads = new HashMap<>();
     private final Map<Long, Set<DetectionSeriesGroupKey>> pendingDetectionGroupKeysByNodeId = new HashMap<>();
+    private final ConcurrentHashMap<NoDomainFpGroupKey, CachedNoDomainFpGroup> noDomainFpGroupCache = new ConcurrentHashMap<>();
+    private final Map<Long, Set<NoDomainFpGroupKey>> noDomainFpGroupKeysByNodeId = new HashMap<>();
+    private final LinkedHashSet<NoDomainFpGroupKey> noDomainFpGroupInsertionOrder = new LinkedHashSet<>();
+    private final Map<NoDomainFpGroupKey, PendingNoDomainFpGroupLoad> pendingNoDomainFpGroupLoads = new HashMap<>();
+    private final Map<Long, Set<NoDomainFpGroupKey>> pendingNoDomainFpGroupKeysByNodeId = new HashMap<>();
     // Bumped ONLY on destructive mutations (delete/update/recalc/historical cross-upload),
     // never on append-only upload commits (which buffer into Pending*Load instead).
     private final Map<Long, Long> seriesNodeInvalidationVersions = new HashMap<>();
@@ -336,6 +444,7 @@ public class ValueService implements ValueServiceInterface {
     private final AtomicLong globalSeriesInvalidationEpoch = new AtomicLong(0);
     private final AtomicLong globalSeriesCommitCounter = new AtomicLong(0);
     private int totalCachedSeriesPoints = 0;
+    private int totalCachedNoDomainFpPoints = 0;
     private final ThreadLocal<WorkExecutionScope> workExecutionScope = new ThreadLocal<>();
 
     public long currentSeriesCommitCounter() {
@@ -366,34 +475,6 @@ public class ValueService implements ValueServiceInterface {
         seriesNodeInvalidationVersions.merge(nodeId, 1L, Long::sum);
     }
 
-    private void linkSeriesKeyLocked(long nodeId, SeriesKey key) {
-        seriesKeysByNodeId.computeIfAbsent(nodeId, _ -> new HashSet<>()).add(key);
-    }
-
-    private void unlinkSeriesKeyLocked(long nodeId, SeriesKey key) {
-        Set<SeriesKey> keys = seriesKeysByNodeId.get(nodeId);
-        if (keys != null) {
-            keys.remove(key);
-            if (keys.isEmpty()) {
-                seriesKeysByNodeId.remove(nodeId);
-            }
-        }
-    }
-
-    private void linkPendingSeriesKeyLocked(SeriesKey key) {
-        pendingSeriesKeysByNodeId.computeIfAbsent(key.rangeNodeId, _ -> new HashSet<>()).add(key);
-        pendingSeriesKeysByNodeId.computeIfAbsent(key.domainNodeId, _ -> new HashSet<>()).add(key);
-        pendingSeriesKeysByNodeId.computeIfAbsent(key.fingerprintNodeId, _ -> new HashSet<>()).add(key);
-        pendingSeriesKeysByNodeId.computeIfAbsent(key.groupNodeId, _ -> new HashSet<>()).add(key);
-    }
-
-    private void unlinkPendingSeriesKeyLocked(SeriesKey key) {
-        unlinkKeyFromMapLocked(pendingSeriesKeysByNodeId, key.rangeNodeId, key);
-        unlinkKeyFromMapLocked(pendingSeriesKeysByNodeId, key.domainNodeId, key);
-        unlinkKeyFromMapLocked(pendingSeriesKeysByNodeId, key.fingerprintNodeId, key);
-        unlinkKeyFromMapLocked(pendingSeriesKeysByNodeId, key.groupNodeId, key);
-    }
-
     private void linkDetectionGroupKeyLocked(DetectionSeriesGroupKey key) {
         detectionGroupKeysByNodeId.computeIfAbsent(key.rangeNodeId, _ -> new HashSet<>()).add(key);
         detectionGroupKeysByNodeId.computeIfAbsent(key.domainNodeId, _ -> new HashSet<>()).add(key);
@@ -422,6 +503,55 @@ public class ValueService implements ValueServiceInterface {
         unlinkKeyFromMapLocked(pendingDetectionGroupKeysByNodeId, key.groupNodeId, key);
     }
 
+    private void linkNoDomainFpGroupKeyLocked(NoDomainFpGroupKey key) {
+        noDomainFpGroupKeysByNodeId.computeIfAbsent(key.rangeNodeId, _ -> new HashSet<>()).add(key);
+        noDomainFpGroupKeysByNodeId.computeIfAbsent(key.groupNodeId, _ -> new HashSet<>()).add(key);
+        noDomainFpGroupKeysByNodeId.computeIfAbsent(key.fingerprintNodeId, _ -> new HashSet<>()).add(key);
+    }
+
+    private void unlinkNoDomainFpGroupKeyLocked(NoDomainFpGroupKey key) {
+        unlinkKeyFromMapLocked(noDomainFpGroupKeysByNodeId, key.rangeNodeId, key);
+        unlinkKeyFromMapLocked(noDomainFpGroupKeysByNodeId, key.groupNodeId, key);
+        unlinkKeyFromMapLocked(noDomainFpGroupKeysByNodeId, key.fingerprintNodeId, key);
+    }
+
+    private void linkPendingNoDomainFpGroupKeyLocked(NoDomainFpGroupKey key) {
+        pendingNoDomainFpGroupKeysByNodeId.computeIfAbsent(key.rangeNodeId, _ -> new HashSet<>()).add(key);
+        pendingNoDomainFpGroupKeysByNodeId.computeIfAbsent(key.groupNodeId, _ -> new HashSet<>()).add(key);
+        pendingNoDomainFpGroupKeysByNodeId.computeIfAbsent(key.fingerprintNodeId, _ -> new HashSet<>()).add(key);
+    }
+
+    private void unlinkPendingNoDomainFpGroupKeyLocked(NoDomainFpGroupKey key) {
+        unlinkKeyFromMapLocked(pendingNoDomainFpGroupKeysByNodeId, key.rangeNodeId, key);
+        unlinkKeyFromMapLocked(pendingNoDomainFpGroupKeysByNodeId, key.groupNodeId, key);
+        unlinkKeyFromMapLocked(pendingNoDomainFpGroupKeysByNodeId, key.fingerprintNodeId, key);
+    }
+
+    private void removeNoDomainFpGroupKeyLocked(NoDomainFpGroupKey key) {
+        CachedNoDomainFpGroup removed = noDomainFpGroupCache.remove(key);
+        noDomainFpGroupInsertionOrder.remove(key);
+        if (removed != null) {
+            totalCachedNoDomainFpPoints = Math.max(0, totalCachedNoDomainFpPoints - removed.size());
+        }
+        unlinkNoDomainFpGroupKeyLocked(key);
+    }
+
+    private void evictNoDomainFpGroupsIfOverLimitLocked(NoDomainFpGroupKey protectKey) {
+        while ((noDomainFpGroupCache.size() > NO_DOMAIN_FP_GROUP_CACHE_MAX_ENTRIES
+                || totalCachedNoDomainFpPoints > NO_DOMAIN_FP_CACHE_MAX_TOTAL_POINTS)
+                && !noDomainFpGroupInsertionOrder.isEmpty()) {
+            Iterator<NoDomainFpGroupKey> it = noDomainFpGroupInsertionOrder.iterator();
+            NoDomainFpGroupKey candidate = it.next();
+            if (candidate.equals(protectKey)) {
+                if (!it.hasNext()) {
+                    break;
+                }
+                candidate = it.next();
+            }
+            removeNoDomainFpGroupKeyLocked(candidate);
+        }
+    }
+
     private static <K> void unlinkKeyFromMapLocked(Map<Long, Set<K>> map, long nodeId, K key) {
         Set<K> keys = map.get(nodeId);
         if (keys != null) {
@@ -432,32 +562,16 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
-    private void removeSeriesKeyLocked(SeriesKey key) {
-        CachedSeries removed = seriesCache.remove(key);
-        seriesInsertionOrder.remove(key);
+    private void removeDetectionGroupKeyLocked(DetectionSeriesGroupKey key) {
+        CachedDetectionGroup removed = detectionGroupCache.remove(key);
+        detectionGroupInsertionOrder.remove(key);
         if (removed != null) {
             totalCachedSeriesPoints = Math.max(0, totalCachedSeriesPoints - removed.size());
         }
-        unlinkSeriesKeyLocked(key.rangeNodeId, key);
-        unlinkSeriesKeyLocked(key.domainNodeId, key);
-        unlinkSeriesKeyLocked(key.fingerprintNodeId, key);
-        unlinkSeriesKeyLocked(key.groupNodeId, key);
-    }
-
-    private void removeDetectionGroupKeyLocked(DetectionSeriesGroupKey key) {
-        detectionGroupCache.remove(key);
-        detectionGroupInsertionOrder.remove(key);
         unlinkDetectionGroupKeyLocked(key);
     }
 
     private void detachPendingForNodeLocked(long nodeId) {
-        Set<SeriesKey> pendingSeries = pendingSeriesKeysByNodeId.remove(nodeId);
-        if (pendingSeries != null) {
-            for (SeriesKey key : List.copyOf(pendingSeries)) {
-                pendingSeriesLoads.remove(key);
-                unlinkPendingSeriesKeyLocked(key);
-            }
-        }
         Set<DetectionSeriesGroupKey> pendingGroups = pendingDetectionGroupKeysByNodeId.remove(nodeId);
         if (pendingGroups != null) {
             for (DetectionSeriesGroupKey key : List.copyOf(pendingGroups)) {
@@ -465,26 +579,18 @@ public class ValueService implements ValueServiceInterface {
                 unlinkPendingDetectionGroupKeyLocked(key);
             }
         }
-    }
-
-    private void evictSeriesIfOverLimitLocked(SeriesKey protectKey) {
-        while ((seriesCache.size() > SERIES_CACHE_MAX_ENTRIES
-                || totalCachedSeriesPoints > SERIES_CACHE_MAX_TOTAL_POINTS)
-                && !seriesInsertionOrder.isEmpty()) {
-            Iterator<SeriesKey> it = seriesInsertionOrder.iterator();
-            SeriesKey candidate = it.next();
-            if (candidate.equals(protectKey)) {
-                if (!it.hasNext()) {
-                    break;
-                }
-                candidate = it.next();
+        Set<NoDomainFpGroupKey> pendingNoDomain = pendingNoDomainFpGroupKeysByNodeId.remove(nodeId);
+        if (pendingNoDomain != null) {
+            for (NoDomainFpGroupKey key : List.copyOf(pendingNoDomain)) {
+                pendingNoDomainFpGroupLoads.remove(key);
+                unlinkPendingNoDomainFpGroupKeyLocked(key);
             }
-            removeSeriesKeyLocked(candidate);
         }
     }
 
     private void evictDetectionGroupsIfOverLimitLocked(DetectionSeriesGroupKey protectKey) {
-        while (detectionGroupCache.size() > DETECTION_GROUP_CACHE_MAX_ENTRIES
+        while ((detectionGroupCache.size() > DETECTION_GROUP_CACHE_MAX_ENTRIES
+                || totalCachedSeriesPoints > SERIES_CACHE_MAX_TOTAL_POINTS)
                 && !detectionGroupInsertionOrder.isEmpty()) {
             Iterator<DetectionSeriesGroupKey> it = detectionGroupInsertionOrder.iterator();
             DetectionSeriesGroupKey candidate = it.next();
@@ -502,19 +608,20 @@ public class ValueService implements ValueServiceInterface {
         globalSeriesCommitCounter.incrementAndGet();
         synchronized (seriesInstallLock) {
             globalSeriesInvalidationEpoch.incrementAndGet();
-            seriesCache.clear();
             nodeHasAnyValueCache.clear();
-            seriesKeysByNodeId.clear();
-            seriesInsertionOrder.clear();
-            pendingSeriesLoads.clear();
-            pendingSeriesKeysByNodeId.clear();
             detectionGroupCache.clear();
             detectionGroupKeysByNodeId.clear();
             detectionGroupInsertionOrder.clear();
             pendingDetectionGroupLoads.clear();
             pendingDetectionGroupKeysByNodeId.clear();
+            noDomainFpGroupCache.clear();
+            noDomainFpGroupKeysByNodeId.clear();
+            noDomainFpGroupInsertionOrder.clear();
+            pendingNoDomainFpGroupLoads.clear();
+            pendingNoDomainFpGroupKeysByNodeId.clear();
             seriesNodeInvalidationVersions.clear();
             totalCachedSeriesPoints = 0;
+            totalCachedNoDomainFpPoints = 0;
         }
     }
 
@@ -523,16 +630,16 @@ public class ValueService implements ValueServiceInterface {
         synchronized (seriesInstallLock) {
             bumpNodeInvalidationVersionLocked(nodeId);
             nodeHasAnyValueCache.remove(nodeId);
-            Set<SeriesKey> keys = seriesKeysByNodeId.remove(nodeId);
-            if (keys != null) {
-                for (SeriesKey key : List.copyOf(keys)) {
-                    removeSeriesKeyLocked(key);
-                }
-            }
             Set<DetectionSeriesGroupKey> groupKeys = detectionGroupKeysByNodeId.remove(nodeId);
             if (groupKeys != null) {
                 for (DetectionSeriesGroupKey key : List.copyOf(groupKeys)) {
                     removeDetectionGroupKeyLocked(key);
+                }
+            }
+            Set<NoDomainFpGroupKey> noDomainKeys = noDomainFpGroupKeysByNodeId.remove(nodeId);
+            if (noDomainKeys != null) {
+                for (NoDomainFpGroupKey key : List.copyOf(noDomainKeys)) {
+                    removeNoDomainFpGroupKeyLocked(key);
                 }
             }
             detachPendingForNodeLocked(nodeId);
@@ -549,16 +656,16 @@ public class ValueService implements ValueServiceInterface {
                 if (nodeId == null) continue;
                 bumpNodeInvalidationVersionLocked(nodeId);
                 nodeHasAnyValueCache.remove(nodeId);
-                Set<SeriesKey> keys = seriesKeysByNodeId.remove(nodeId);
-                if (keys != null) {
-                    for (SeriesKey key : List.copyOf(keys)) {
-                        removeSeriesKeyLocked(key);
-                    }
-                }
                 Set<DetectionSeriesGroupKey> groupKeys = detectionGroupKeysByNodeId.remove(nodeId);
                 if (groupKeys != null) {
                     for (DetectionSeriesGroupKey key : List.copyOf(groupKeys)) {
                         removeDetectionGroupKeyLocked(key);
+                    }
+                }
+                Set<NoDomainFpGroupKey> noDomainKeys = noDomainFpGroupKeysByNodeId.remove(nodeId);
+                if (noDomainKeys != null) {
+                    for (NoDomainFpGroupKey key : List.copyOf(noDomainKeys)) {
+                        removeNoDomainFpGroupKeyLocked(key);
                     }
                 }
                 detachPendingForNodeLocked(nodeId);
@@ -613,27 +720,6 @@ public class ValueService implements ValueServiceInterface {
         }
     }
 
-    private List<Map.Entry<SeriesKey, CachedSeries>> collectAffectedSeriesLocked(
-            long nodeId, List<Map.Entry<SeriesKey, CachedSeries>> acc, Set<SeriesKey> seenKeys) {
-        Set<SeriesKey> keys = seriesKeysByNodeId.get(nodeId);
-        if (keys == null || keys.isEmpty()) {
-            return acc;
-        }
-        for (SeriesKey key : keys) {
-            if (seenKeys != null && !seenKeys.add(key)) {
-                continue;
-            }
-            CachedSeries series = seriesCache.get(key);
-            if (series != null) {
-                if (acc == null) {
-                    acc = new ArrayList<>(keys.size());
-                }
-                acc.add(Map.entry(key, series));
-            }
-        }
-        return acc;
-    }
-
     private List<InFlightValue> findGroupAncestors(UploadContext ctx, InFlightValue start, long groupNodeId) {
         if (start.nodeId == groupNodeId) {
             return List.of(start);
@@ -667,27 +753,6 @@ public class ValueService implements ValueServiceInterface {
             }
         }
         return groups != null ? groups : List.of();
-    }
-
-    private List<Map.Entry<SeriesKey, PendingSeriesLoad>> collectAffectedPendingSeriesLocked(
-            long nodeId, List<Map.Entry<SeriesKey, PendingSeriesLoad>> acc, Set<SeriesKey> seenKeys) {
-        Set<SeriesKey> keys = pendingSeriesKeysByNodeId.get(nodeId);
-        if (keys == null || keys.isEmpty()) {
-            return acc;
-        }
-        for (SeriesKey key : keys) {
-            if (seenKeys != null && !seenKeys.add(key)) {
-                continue;
-            }
-            PendingSeriesLoad pending = pendingSeriesLoads.get(key);
-            if (pending != null) {
-                if (acc == null) {
-                    acc = new ArrayList<>(keys.size());
-                }
-                acc.add(Map.entry(key, pending));
-            }
-        }
-        return acc;
     }
 
     private List<Map.Entry<DetectionSeriesGroupKey, CachedDetectionGroup>> collectAffectedDetectionGroupsLocked(
@@ -732,6 +797,150 @@ public class ValueService implements ValueServiceInterface {
             }
         }
         return acc;
+    }
+
+    private List<Map.Entry<NoDomainFpGroupKey, CachedNoDomainFpGroup>> collectAffectedNoDomainFpGroupsLocked(
+            long nodeId, List<Map.Entry<NoDomainFpGroupKey, CachedNoDomainFpGroup>> acc,
+            Set<NoDomainFpGroupKey> seenKeys) {
+        Set<NoDomainFpGroupKey> keys = noDomainFpGroupKeysByNodeId.get(nodeId);
+        if (keys == null || keys.isEmpty()) {
+            return acc;
+        }
+        for (NoDomainFpGroupKey key : keys) {
+            if (seenKeys != null && !seenKeys.add(key)) {
+                continue;
+            }
+            CachedNoDomainFpGroup group = noDomainFpGroupCache.get(key);
+            if (group != null) {
+                if (acc == null) {
+                    acc = new ArrayList<>(keys.size());
+                }
+                acc.add(Map.entry(key, group));
+            }
+        }
+        return acc;
+    }
+
+    private List<Map.Entry<NoDomainFpGroupKey, PendingNoDomainFpGroupLoad>> collectAffectedPendingNoDomainFpGroupsLocked(
+            long nodeId, List<Map.Entry<NoDomainFpGroupKey, PendingNoDomainFpGroupLoad>> acc,
+            Set<NoDomainFpGroupKey> seenKeys) {
+        Set<NoDomainFpGroupKey> keys = pendingNoDomainFpGroupKeysByNodeId.get(nodeId);
+        if (keys == null || keys.isEmpty()) {
+            return acc;
+        }
+        for (NoDomainFpGroupKey key : keys) {
+            if (seenKeys != null && !seenKeys.add(key)) {
+                continue;
+            }
+            PendingNoDomainFpGroupLoad pending = pendingNoDomainFpGroupLoads.get(key);
+            if (pending != null) {
+                if (acc == null) {
+                    acc = new ArrayList<>(keys.size());
+                }
+                acc.add(Map.entry(key, pending));
+            }
+        }
+        return acc;
+    }
+
+    private static List<InFlightValue> collectGroupNodeValues(
+            UploadContext ctx, InFlightValue groupVal, long targetNodeId) {
+        if (targetNodeId == groupVal.nodeId) {
+            return groupVal.data != null ? List.of(groupVal) : List.of();
+        }
+        List<Long> rootChildren = ctx.childrenByParentId.get(groupVal.id);
+        if (rootChildren == null || rootChildren.isEmpty()) {
+            return List.of();
+        }
+        List<InFlightValue> found = null;
+        ArrayDeque<Long> queue = new ArrayDeque<>(rootChildren.size());
+        Set<Long> visited = new HashSet<>();
+        for (Long cid : rootChildren) {
+            if (visited.add(cid)) {
+                queue.add(cid);
+            }
+        }
+        while (!queue.isEmpty()) {
+            long vid = queue.poll();
+            InFlightValue iv = ctx.byValueId.get(vid);
+            if (iv == null) continue;
+            if (iv.nodeId == targetNodeId && iv.data != null) {
+                if (found == null) {
+                    found = new ArrayList<>(2);
+                }
+                found.add(iv);
+            }
+            List<Long> children = ctx.childrenByParentId.get(vid);
+            if (children != null) {
+                for (Long cid : children) {
+                    if (visited.add(cid)) {
+                        queue.add(cid);
+                    }
+                }
+            }
+        }
+        return found != null ? found : List.of();
+    }
+
+    private int applyNoDomainFpGroupFromUploadContext(
+            UploadContext ctx, NoDomainFpGroupKey key,
+            CachedNoDomainFpGroup group, PendingNoDomainFpGroupLoad pending,
+            List<SiblingParentValue> siblingValues) {
+        int added = 0;
+        if (ctx.hasValuesForNode(key.groupNodeId)
+                && ctx.hasValuesForNode(key.rangeNodeId)
+                && ctx.hasValuesForNode(key.fingerprintNodeId)) {
+            List<InFlightValue> rangeVals = ctx.getValuesForNode(key.rangeNodeId);
+            Map<Long, List<InFlightValue>> rangesByGroupId = new HashMap<>(Math.max(4, rangeVals.size() * 2));
+            for (InFlightValue rv : rangeVals) {
+                for (InFlightValue groupVal : findGroupAncestors(ctx, rv, key.groupNodeId)) {
+                    rangesByGroupId.computeIfAbsent(groupVal.id, _ -> new ArrayList<>(1)).add(rv);
+                }
+            }
+            for (Map.Entry<Long, List<InFlightValue>> grpEntry : rangesByGroupId.entrySet()) {
+                InFlightValue groupVal = ctx.byValueId.get(grpEntry.getKey());
+                if (groupVal == null) continue;
+                List<InFlightValue> fpVals = collectGroupNodeValues(ctx, groupVal, key.fingerprintNodeId);
+                if (fpVals.isEmpty()) {
+                    continue;
+                }
+                for (InFlightValue fv : fpVals) {
+                    for (InFlightValue rv : grpEntry.getValue()) {
+                        if (group != null) {
+                            if (group.addIfAbsent(fv.data, rv.createdAt, rv.id, rv.rootId, rv.data)) {
+                                added++;
+                            }
+                        } else if (pending != null) {
+                            pending.bufferOrApply(fv.data, rv.createdAt, rv.id, rv.rootId, rv.data);
+                        }
+                    }
+                }
+            }
+        }
+        if (siblingValues != null) {
+            for (SiblingParentValue sv : siblingValues) {
+                if (sv.value().nodeId != key.rangeNodeId) continue;
+                InFlightValue parentIv = sv.ownerCtx().byValueId.get(sv.parentId());
+                if (parentIv == null) continue;
+                List<InFlightValue> groups = parentIv.nodeId == key.groupNodeId
+                        ? List.of(parentIv)
+                        : findGroupAncestors(sv.ownerCtx(), parentIv, key.groupNodeId);
+                for (InFlightValue groupVal : groups) {
+                    List<InFlightValue> fpVals = collectGroupNodeValues(sv.ownerCtx(), groupVal, key.fingerprintNodeId);
+                    if (fpVals.isEmpty()) continue;
+                    for (InFlightValue fv : fpVals) {
+                        if (group != null) {
+                            if (group.addIfAbsent(fv.data, sv.value().createdAt, sv.value().id, sv.value().rootId, sv.value().data)) {
+                                added++;
+                            }
+                        } else if (pending != null) {
+                            pending.bufferOrApply(fv.data, sv.value().createdAt, sv.value().id, sv.value().rootId, sv.value().data);
+                        }
+                    }
+                }
+            }
+        }
+        return added;
     }
 
     private record SiblingParentValue(InFlightValue value, UploadContext ownerCtx, long parentId) {}
@@ -792,90 +1001,11 @@ public class ValueService implements ValueServiceInterface {
                 domainVals != null ? domainVals : List.of());
     }
 
-    private int applySeriesFromUploadContext(
-            UploadContext ctx, SeriesKey key, CachedSeries series, PendingSeriesLoad pending,
-            List<SiblingParentValue> siblingValues) {
-        int added = 0;
-        if (ctx.hasValuesForNode(key.groupNodeId)
-                && ctx.hasValuesForNode(key.rangeNodeId)
-                && ctx.hasValuesForNode(key.domainNodeId)
-                && ctx.hasValuesForNode(key.fingerprintNodeId)) {
-            List<InFlightValue> rangeVals = ctx.getValuesForNode(key.rangeNodeId);
-            Map<Long, List<InFlightValue>> rangesByGroupId = new HashMap<>(Math.max(4, rangeVals.size() * 2));
-            for (InFlightValue rv : rangeVals) {
-                for (InFlightValue groupVal : findGroupAncestors(ctx, rv, key.groupNodeId)) {
-                    rangesByGroupId.computeIfAbsent(groupVal.id, _ -> new ArrayList<>(1)).add(rv);
-                }
-            }
-            for (Map.Entry<Long, List<InFlightValue>> grpEntry : rangesByGroupId.entrySet()) {
-                InFlightValue groupVal = ctx.byValueId.get(grpEntry.getKey());
-                if (groupVal == null) continue;
-                GroupFpDomain gfd = collectGroupFpAndDomain(ctx, groupVal, key.fingerprintNodeId, key.domainNodeId);
-                boolean fpMatched = false;
-                for (InFlightValue fv : gfd.fpVals()) {
-                    if (Objects.equals(fv.data, key.fingerprintValue)) {
-                        fpMatched = true;
-                        break;
-                    }
-                }
-                if (!fpMatched || gfd.domainVals().isEmpty()) {
-                    continue;
-                }
-                for (InFlightValue dv : gfd.domainVals()) {
-                    for (InFlightValue rv : grpEntry.getValue()) {
-                        JqValue rangeData = rv.data != null ? rv.data : JqNull.NULL;
-                        GroupRangeValue grv = new GroupRangeValue(groupVal.id, dv.id, rv.id, rangeData);
-                        if (series != null) {
-                            if (series.addIfAbsent(dv.data, grv)) {
-                                added++;
-                            }
-                        } else if (pending != null) {
-                            pending.bufferOrApply(dv.data, grv);
-                        }
-                    }
-                }
-            }
-        }
-        if (siblingValues != null) {
-            for (SiblingParentValue sv : siblingValues) {
-                if (sv.value().nodeId != key.rangeNodeId) continue;
-                InFlightValue parentIv = sv.ownerCtx().byValueId.get(sv.parentId());
-                if (parentIv == null) continue;
-                List<InFlightValue> groups = parentIv.nodeId == key.groupNodeId
-                        ? List.of(parentIv)
-                        : findGroupAncestors(sv.ownerCtx(), parentIv, key.groupNodeId);
-                for (InFlightValue groupVal : groups) {
-                    GroupFpDomain gfd = collectGroupFpAndDomain(
-                            sv.ownerCtx(), groupVal, key.fingerprintNodeId, key.domainNodeId);
-                    boolean fpMatched = false;
-                    for (InFlightValue fv : gfd.fpVals()) {
-                        if (Objects.equals(fv.data, key.fingerprintValue)) {
-                            fpMatched = true;
-                            break;
-                        }
-                    }
-                    if (!fpMatched || gfd.domainVals().isEmpty()) continue;
-                    JqValue rangeData = sv.value().data != null ? sv.value().data : JqNull.NULL;
-                    for (InFlightValue dv : gfd.domainVals()) {
-                        GroupRangeValue grv = new GroupRangeValue(groupVal.id, dv.id, sv.value().id, rangeData);
-                        if (series != null) {
-                            if (series.addIfAbsent(dv.data, grv)) {
-                                added++;
-                            }
-                        } else if (pending != null) {
-                            pending.bufferOrApply(dv.data, grv);
-                        }
-                    }
-                }
-            }
-        }
-        return added;
-    }
-
-    private void applyDetectionGroupFromUploadContext(
+    private int applyDetectionGroupFromUploadContext(
             UploadContext ctx, DetectionSeriesGroupKey key,
             CachedDetectionGroup group, PendingDetectionGroupLoad pending,
             List<SiblingParentValue> siblingValues) {
+        int added = 0;
         if (ctx.hasValuesForNode(key.groupNodeId)
                 && ctx.hasValuesForNode(key.rangeNodeId)
                 && ctx.hasValuesForNode(key.domainNodeId)
@@ -900,7 +1030,9 @@ public class ValueService implements ValueServiceInterface {
                             JqValue rangeData = rv.data != null ? rv.data : JqNull.NULL;
                             GroupRangeValue grv = new GroupRangeValue(groupVal.id, dv.id, rv.id, rangeData);
                             if (group != null) {
-                                group.addIfAbsent(fv.data, dv.data, grv);
+                                if (group.addIfAbsent(fv.data, dv.data, grv)) {
+                                    added++;
+                                }
                             } else if (pending != null) {
                                 pending.bufferOrApply(fv.data, dv.data, grv);
                             }
@@ -926,7 +1058,9 @@ public class ValueService implements ValueServiceInterface {
                         for (InFlightValue dv : gfd.domainVals()) {
                             GroupRangeValue grv = new GroupRangeValue(groupVal.id, dv.id, sv.value().id, rangeData);
                             if (group != null) {
-                                group.addIfAbsent(fv.data, dv.data, grv);
+                                if (group.addIfAbsent(fv.data, dv.data, grv)) {
+                                    added++;
+                                }
                             } else if (pending != null) {
                                 pending.bufferOrApply(fv.data, dv.data, grv);
                             }
@@ -935,6 +1069,7 @@ public class ValueService implements ValueServiceInterface {
                 }
             }
         }
+        return added;
     }
 
     /**
@@ -959,7 +1094,7 @@ public class ValueService implements ValueServiceInterface {
                 extraNodeIds.add(nid);
             }
         }
-        if (seriesCache.isEmpty() && detectionGroupCache.isEmpty()
+        if (detectionGroupCache.isEmpty() && noDomainFpGroupCache.isEmpty()
                 && activeSeriesLoads.get() == 0 && nodeHasAnyValueCache.isEmpty()) {
             return;
         }
@@ -994,65 +1129,53 @@ public class ValueService implements ValueServiceInterface {
         if (historicalCrossUploadNodeIds != null) {
             invalidateSeriesForNodes(historicalCrossUploadNodeIds);
         }
-        List<Map.Entry<SeriesKey, CachedSeries>> affectedSeries = null;
-        List<Map.Entry<SeriesKey, PendingSeriesLoad>> affectedPendingSeries = null;
         List<Map.Entry<DetectionSeriesGroupKey, CachedDetectionGroup>> affectedGroups = null;
         List<Map.Entry<DetectionSeriesGroupKey, PendingDetectionGroupLoad>> affectedPendingGroups = null;
+        List<Map.Entry<NoDomainFpGroupKey, CachedNoDomainFpGroup>> affectedNoDomain = null;
+        List<Map.Entry<NoDomainFpGroupKey, PendingNoDomainFpGroupLoad>> affectedPendingNoDomain = null;
         synchronized (seriesInstallLock) {
             if (extraNodeIds == null) {
                 if (nodeHasAnyValueCache.size() < NODE_HAS_VALUE_CACHE_MAX_ENTRIES
                         || nodeHasAnyValueCache.containsKey(firstNodeId)) {
                     nodeHasAnyValueCache.put(firstNodeId, Boolean.TRUE);
                 }
-                affectedSeries = collectAffectedSeriesLocked(firstNodeId, null, null);
-                affectedPendingSeries = collectAffectedPendingSeriesLocked(firstNodeId, null, null);
                 affectedGroups = collectAffectedDetectionGroupsLocked(firstNodeId, null, null);
                 affectedPendingGroups = collectAffectedPendingDetectionGroupsLocked(firstNodeId, null, null);
+                affectedNoDomain = collectAffectedNoDomainFpGroupsLocked(firstNodeId, null, null);
+                affectedPendingNoDomain = collectAffectedPendingNoDomainFpGroupsLocked(firstNodeId, null, null);
             } else {
-                Set<SeriesKey> seenSeries = new HashSet<>();
-                Set<SeriesKey> seenPendingSeries = new HashSet<>();
                 Set<DetectionSeriesGroupKey> seenGroups = new HashSet<>();
                 Set<DetectionSeriesGroupKey> seenPendingGroups = new HashSet<>();
+                Set<NoDomainFpGroupKey> seenNoDomain = new HashSet<>();
+                Set<NoDomainFpGroupKey> seenPendingNoDomain = new HashSet<>();
                 for (Long nid : extraNodeIds) {
                     if (nodeHasAnyValueCache.size() < NODE_HAS_VALUE_CACHE_MAX_ENTRIES
                             || nodeHasAnyValueCache.containsKey(nid)) {
                         nodeHasAnyValueCache.put(nid, Boolean.TRUE);
                     }
-                    affectedSeries = collectAffectedSeriesLocked(nid, affectedSeries, seenSeries);
-                    affectedPendingSeries = collectAffectedPendingSeriesLocked(nid, affectedPendingSeries, seenPendingSeries);
                     affectedGroups = collectAffectedDetectionGroupsLocked(nid, affectedGroups, seenGroups);
                     affectedPendingGroups = collectAffectedPendingDetectionGroupsLocked(nid, affectedPendingGroups, seenPendingGroups);
+                    affectedNoDomain = collectAffectedNoDomainFpGroupsLocked(nid, affectedNoDomain, seenNoDomain);
+                    affectedPendingNoDomain = collectAffectedPendingNoDomainFpGroupsLocked(nid, affectedPendingNoDomain, seenPendingNoDomain);
                 }
             }
         }
-        if (affectedSeries == null && affectedPendingSeries == null
-                && affectedGroups == null && affectedPendingGroups == null) {
+        if (affectedGroups == null && affectedPendingGroups == null
+                && affectedNoDomain == null && affectedPendingNoDomain == null) {
             return;
         }
 
-        List<Map.Entry<SeriesKey, Integer>> addedPerSeries = null;
-        if (affectedSeries != null) {
-            for (Map.Entry<SeriesKey, CachedSeries> entry : affectedSeries) {
-                int added = applySeriesFromUploadContext(
-                        ctx, entry.getKey(), entry.getValue(), null, siblingValues);
-                if (added > 0) {
-                    if (addedPerSeries == null) {
-                        addedPerSeries = new ArrayList<>(2);
-                    }
-                    addedPerSeries.add(Map.entry(entry.getKey(), added));
-                }
-            }
-        }
-        if (affectedPendingSeries != null) {
-            for (Map.Entry<SeriesKey, PendingSeriesLoad> entry : affectedPendingSeries) {
-                applySeriesFromUploadContext(
-                        ctx, entry.getKey(), null, entry.getValue(), siblingValues);
-            }
-        }
+        List<Map.Entry<DetectionSeriesGroupKey, Integer>> addedPerGroup = null;
         if (affectedGroups != null) {
             for (Map.Entry<DetectionSeriesGroupKey, CachedDetectionGroup> entry : affectedGroups) {
-                applyDetectionGroupFromUploadContext(
+                int added = applyDetectionGroupFromUploadContext(
                         ctx, entry.getKey(), entry.getValue(), null, siblingValues);
+                if (added > 0) {
+                    if (addedPerGroup == null) {
+                        addedPerGroup = new ArrayList<>(2);
+                    }
+                    addedPerGroup.add(Map.entry(entry.getKey(), added));
+                }
             }
         }
         if (affectedPendingGroups != null) {
@@ -1061,17 +1184,48 @@ public class ValueService implements ValueServiceInterface {
                         ctx, entry.getKey(), null, entry.getValue(), siblingValues);
             }
         }
-
-        if (addedPerSeries != null) {
-            synchronized (seriesInstallLock) {
-                SeriesKey lastKey = null;
-                for (Map.Entry<SeriesKey, Integer> e : addedPerSeries) {
-                    if (seriesCache.containsKey(e.getKey())) {
-                        totalCachedSeriesPoints += e.getValue();
-                        lastKey = e.getKey();
+        List<Map.Entry<NoDomainFpGroupKey, Integer>> addedPerNoDomain = null;
+        if (affectedNoDomain != null) {
+            for (Map.Entry<NoDomainFpGroupKey, CachedNoDomainFpGroup> entry : affectedNoDomain) {
+                int added = applyNoDomainFpGroupFromUploadContext(
+                        ctx, entry.getKey(), entry.getValue(), null, siblingValues);
+                if (added > 0) {
+                    if (addedPerNoDomain == null) {
+                        addedPerNoDomain = new ArrayList<>(2);
                     }
+                    addedPerNoDomain.add(Map.entry(entry.getKey(), added));
                 }
-                evictSeriesIfOverLimitLocked(lastKey);
+            }
+        }
+        if (affectedPendingNoDomain != null) {
+            for (Map.Entry<NoDomainFpGroupKey, PendingNoDomainFpGroupLoad> entry : affectedPendingNoDomain) {
+                applyNoDomainFpGroupFromUploadContext(
+                        ctx, entry.getKey(), null, entry.getValue(), siblingValues);
+            }
+        }
+
+        if (addedPerGroup != null || addedPerNoDomain != null) {
+            synchronized (seriesInstallLock) {
+                if (addedPerGroup != null) {
+                    DetectionSeriesGroupKey lastKey = null;
+                    for (Map.Entry<DetectionSeriesGroupKey, Integer> e : addedPerGroup) {
+                        if (detectionGroupCache.containsKey(e.getKey())) {
+                            totalCachedSeriesPoints += e.getValue();
+                            lastKey = e.getKey();
+                        }
+                    }
+                    evictDetectionGroupsIfOverLimitLocked(lastKey);
+                }
+                if (addedPerNoDomain != null) {
+                    NoDomainFpGroupKey lastKey = null;
+                    for (Map.Entry<NoDomainFpGroupKey, Integer> e : addedPerNoDomain) {
+                        if (noDomainFpGroupCache.containsKey(e.getKey())) {
+                            totalCachedNoDomainFpPoints += e.getValue();
+                            lastKey = e.getKey();
+                        }
+                    }
+                    evictNoDomainFpGroupsIfOverLimitLocked(lastKey);
+                }
             }
         }
     }
@@ -1086,19 +1240,25 @@ public class ValueService implements ValueServiceInterface {
         public final long id;
         public final int idx;
         public final long nodeId;
+        public final Long rootId;
+        public final LocalDateTime createdAt;
         public final JqValue data;
         public final long[] sourceIds;
         public final boolean ephemeral;
         final String path;
 
-        public InFlightValue(long id, int idx, long nodeId, JqValue data, long[] sourceIds, boolean ephemeral) {
-            this(id, idx, nodeId, data, sourceIds, ephemeral, null);
+        public InFlightValue(long id, int idx, long nodeId, Long rootId, LocalDateTime createdAt,
+                             JqValue data, long[] sourceIds, boolean ephemeral) {
+            this(id, idx, nodeId, rootId, createdAt, data, sourceIds, ephemeral, null);
         }
 
-        private InFlightValue(long id, int idx, long nodeId, JqValue data, long[] sourceIds, boolean ephemeral, String path) {
+        private InFlightValue(long id, int idx, long nodeId, Long rootId, LocalDateTime createdAt,
+                              JqValue data, long[] sourceIds, boolean ephemeral, String path) {
             this.id = id;
             this.idx = idx;
             this.nodeId = nodeId;
+            this.rootId = rootId;
+            this.createdAt = createdAt;
             this.data = data;
             this.sourceIds = sourceIds != null ? sourceIds : new long[0];
             this.ephemeral = ephemeral;
@@ -1106,11 +1266,11 @@ public class ValueService implements ValueServiceInterface {
         }
 
         InFlightValue withPath(String computedPath) {
-            return new InFlightValue(id, idx, nodeId, data, sourceIds, ephemeral, computedPath);
+            return new InFlightValue(id, idx, nodeId, rootId, createdAt, data, sourceIds, ephemeral, computedPath);
         }
 
         InFlightValue withData(JqValue updatedData) {
-            return new InFlightValue(id, idx, nodeId, updatedData, sourceIds, ephemeral, path);
+            return new InFlightValue(id, idx, nodeId, rootId, createdAt, updatedData, sourceIds, ephemeral, path);
         }
     }
 
@@ -1357,7 +1517,8 @@ public class ValueService implements ValueServiceInterface {
         volatile boolean invalidated = false;
 
         UploadContext(long rootValueId, long rootNodeId, long folderId, String folderName,
-                      JqValue rootData, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
+                      LocalDateTime rootCreatedAt, JqValue rootData,
+                      Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
                       UploadNodeGraph nodeGraph) {
             this.rootValueId = rootValueId;
             this.rootNodeId = rootNodeId;
@@ -1368,7 +1529,8 @@ public class ValueService implements ValueServiceInterface {
             this.evictableNodeIds = evictableNodeIds;
             this.nodeGraph = nodeGraph;
             String rootPath = rootNodeId + "=0,";
-            InFlightValue rootVal = new InFlightValue(rootValueId, 0, rootNodeId, rootData, new long[0], false, rootPath);
+            InFlightValue rootVal = new InFlightValue(
+                    rootValueId, 0, rootNodeId, null, rootCreatedAt, rootData, new long[0], false, rootPath);
             byValueId.put(rootValueId, rootVal);
             byNodeId.put(rootNodeId, List.of(rootVal));
         }
@@ -1556,6 +1718,89 @@ public class ValueService implements ValueServiceInterface {
         return value != null && value.node != null && value.node.type() == NodeType.ROOT;
     }
 
+    private boolean isRootNodeId(long nodeId) {
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope != null && scope.uploadCtx() != null) {
+            UploadNodeGraph graph = scope.uploadCtx().nodeGraph;
+            if (graph != null) {
+                NodeEntity stub = graph.stubById.get(nodeId);
+                if (stub != null) {
+                    return stub.type() == NodeType.ROOT;
+                }
+            }
+        }
+        NodeEntity node = em.find(NodeEntity.class, nodeId);
+        return node != null && node.type() == NodeType.ROOT;
+    }
+
+    private boolean isDetectionNodeId(long nodeId) {
+        WorkExecutionScope scope = workExecutionScope.get();
+        if (scope != null && scope.uploadCtx() != null) {
+            UploadNodeGraph graph = scope.uploadCtx().nodeGraph;
+            if (graph != null) {
+                NodeEntity stub = graph.stubById.get(nodeId);
+                if (stub != null) {
+                    return stub.isDetection();
+                }
+            }
+        }
+        NodeEntity node = em.find(NodeEntity.class, nodeId);
+        return node != null && node.isDetection();
+    }
+
+    private boolean isRootValueId(long valueId) {
+        if (inFlightUploads.containsKey(valueId)) {
+            return true;
+        }
+        ValueEntity v = em.find(ValueEntity.class, valueId);
+        return v != null && isRootEntity(v);
+    }
+
+    private boolean isRootValue(ValueEntity value) {
+        if (value == null || value.rootId != null) {
+            return false;
+        }
+        if (value.node != null) {
+            return value.node.type() == NodeType.ROOT;
+        }
+        return value.id != null && isRootValueId(value.id);
+    }
+
+    /**
+     * Resolves the denormalized {@code root_id} to store on a newly derived
+     * {@link ValueEntity} from its first source entity, before detached sources
+     * are replaced with uninitialized JPA reference proxies.
+     */
+    Long resolveRootIdForSource(ValueEntity src) {
+        if (src == null) {
+            return null;
+        }
+        if (src.rootId != null) {
+            return src.rootId;
+        }
+        if (src.id != null) {
+            UploadContext owner = uploadByValueId.get(src.id);
+            if (owner != null) {
+                return owner.rootValueId;
+            }
+        }
+        if (isRootEntity(src)) {
+            return src.id;
+        }
+        if (src.id != null) {
+            ValueEntity managed = em.find(ValueEntity.class, src.id);
+            if (managed != null) {
+                if (managed.rootId != null) {
+                    return managed.rootId;
+                }
+                if (isRootEntity(managed)) {
+                    return managed.id;
+                }
+            }
+        }
+        return null;
+    }
+
     private JqValue loadUploadPayload(long valueId) {
         UploadPayloadEntity payload = UploadPayloadEntity.findById(valueId);
         return payload != null ? UploadPayloadCodec.decompressToJqValue(payload) : null;
@@ -1635,6 +1880,7 @@ public class ValueService implements ValueServiceInterface {
                 copy.idx = v.idx;
                 copy.node = v.node;
                 copy.folder = v.folder;
+                copy.rootId = v.rootId;
                 copy.data = payload;
                 result.add(copy);
             } else {
@@ -1702,6 +1948,7 @@ public class ValueService implements ValueServiceInterface {
         v.id = iv.id;
         v.idx = iv.idx;
         v.node = node;
+        v.rootId = iv.rootId;
         v.data = iv.data;
         return v;
     }
@@ -1724,6 +1971,7 @@ public class ValueService implements ValueServiceInterface {
                     copy.idx = v.idx;
                     copy.node = v.node;
                     copy.folder = v.folder;
+                    copy.rootId = v.rootId;
                     copy.data = ephemeral;
                     result.set(i, copy);
                 }
@@ -1923,8 +2171,11 @@ public class ValueService implements ValueServiceInterface {
     }
 
     private record RootCreation(long rootValueId, long rootNodeId, long folderId, String folderName,
-                                List<Work> works, Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
+                                LocalDateTime rootCreatedAt, List<Work> works,
+                                Set<Long> ephemeralNodeIds, Set<Long> evictableNodeIds,
                                 UploadNodeGraph nodeGraph, FolderUploadMetadata cacheableMetadata) {}
+
+    private record FastRootInsert(long rootValueId, LocalDateTime createdAt) {}
 
     @SuppressWarnings("unchecked")
     private List<Object[]> queryUploadNodeFlags(long groupId) {
@@ -1982,9 +2233,9 @@ public class ValueService implements ValueServiceInterface {
         long lookupEpoch = folderUploadCacheEpoch.get();
         FolderUploadMetadata cached = folderUploadCache.get(folderId);
         if (cached != null) {
-            long rootValueId;
+            FastRootInsert inserted;
             try {
-                rootValueId = workService.callInNewTransaction(() -> {
+                inserted = workService.callInNewTransaction(() -> {
                     FolderEntity folderRef = em.getReference(FolderEntity.class, folderId);
                     NodeEntity rootRef = em.getReference(NodeEntity.class, cached.rootNodeId());
                     ValueEntity newValue = new ValueEntity(folderRef, rootRef, null);
@@ -1999,7 +2250,7 @@ public class ValueService implements ValueServiceInterface {
                         tracking.completed = true;
                     }
                     tracking.persist();
-                    return newValue.id;
+                    return new FastRootInsert(newValue.id, newValue.getCreatedAt());
                 });
             } catch (RuntimeException e) {
                 synchronized (folderUploadCacheLock) {
@@ -2009,11 +2260,12 @@ public class ValueService implements ValueServiceInterface {
                 }
                 throw e;
             }
+            long rootValueId = inserted.rootValueId();
             if (!cached.topLevelWorks().isEmpty()) {
                 boolean graphFresh = folderUploadCacheEpoch.get() == lookupEpoch;
                 UploadContext ctx = new UploadContext(
                         rootValueId, cached.rootNodeId(), cached.folderId(), cached.folderName(),
-                        data, cached.ephemeralNodeIds(), cached.evictableNodeIds(),
+                        inserted.createdAt(), data, cached.ephemeralNodeIds(), cached.evictableNodeIds(),
                         graphFresh ? cached.nodeGraph() : null);
                 if (!graphFresh) {
                     ctx.ephemeralFlagsStale = true;
@@ -2107,7 +2359,7 @@ public class ValueService implements ValueServiceInterface {
                             templates, ephemeralNodeIds, evictableNodeIds, nodeGraph)
                     : null;
             return new RootCreation(newValue.id, folder.group.root.id, folder.id, folder.name,
-                    works, ephemeralNodeIds, evictableNodeIds, nodeGraph, cacheable);
+                    newValue.getCreatedAt(), works, ephemeralNodeIds, evictableNodeIds, nodeGraph, cacheable);
         });
         if (created.cacheableMetadata() != null) {
             synchronized (folderUploadCacheLock) {
@@ -2126,7 +2378,7 @@ public class ValueService implements ValueServiceInterface {
             boolean graphFresh = folderUploadCacheEpoch.get() == missEpoch;
             UploadContext ctx = new UploadContext(
                     created.rootValueId(), created.rootNodeId(), created.folderId(), created.folderName(),
-                    data, created.ephemeralNodeIds(), created.evictableNodeIds(),
+                    created.rootCreatedAt(), data, created.ephemeralNodeIds(), created.evictableNodeIds(),
                     graphFresh ? created.nodeGraph() : null);
             if (!graphFresh) {
                 ctx.ephemeralFlagsStale = true;
@@ -2165,6 +2417,23 @@ public class ValueService implements ValueServiceInterface {
                 value.folder = em.getReference(FolderEntity.class, value.folder.id);
             }
             if (value.sources != null && !value.sources.isEmpty()) {
+                // Ensure any transient sources receive IDs before deriving rootId, and
+                // derive rootId before replacing detached sources with uninitialized proxies.
+                if (value.rootId == null) {
+                    for (int i = 0, size = value.sources.size(); i < size; i++) {
+                        ValueEntity s = value.sources.get(i);
+                        if (s != null && s.id == null) {
+                            persistOrMerge(s);
+                        }
+                    }
+                    for (int i = 0, size = value.sources.size(); i < size; i++) {
+                        Long resolved = resolveRootIdForSource(value.sources.get(i));
+                        if (resolved != null) {
+                            value.rootId = resolved;
+                            break;
+                        }
+                    }
+                }
                 boolean needsReattach = false;
                 for (int i = 0, size = value.sources.size(); i < size; i++) {
                     ValueEntity s = value.sources.get(i);
@@ -2270,12 +2539,21 @@ public class ValueService implements ValueServiceInterface {
 
     @Transactional
     public void deleteForFolder(long folderId) {
-        // Bulk delete - no parent count checks needed since entire folder is going away
-        em.createNativeQuery("DELETE FROM value_edge WHERE child_id IN (SELECT id FROM value WHERE folder_id = :fid)")
-                .setParameter("fid", folderId).executeUpdate();
-        em.createNativeQuery("DELETE FROM value_edge WHERE parent_id IN (SELECT id FROM value WHERE folder_id = :fid)")
-                .setParameter("fid", folderId).executeUpdate();
+        // Bulk delete both folder-owned rows (roots + detections) and all derived rows
+        // referencing them via root_id (whose folder_id is NULL).
+        em.createNativeQuery("""
+                DELETE FROM value_edge
+                WHERE child_id IN (
+                    SELECT id FROM value WHERE folder_id = :fid
+                       OR root_id IN (SELECT id FROM value WHERE folder_id = :fid)
+                ) OR parent_id IN (
+                    SELECT id FROM value WHERE folder_id = :fid
+                       OR root_id IN (SELECT id FROM value WHERE folder_id = :fid)
+                )
+                """).setParameter("fid", folderId).executeUpdate();
         em.createNativeQuery("DELETE FROM upload_payload WHERE value_id IN (SELECT id FROM value WHERE folder_id = :fid)")
+                .setParameter("fid", folderId).executeUpdate();
+        em.createNativeQuery("DELETE FROM value WHERE root_id IN (SELECT id FROM value WHERE folder_id = :fid)")
                 .setParameter("fid", folderId).executeUpdate();
         em.createNativeQuery("DELETE FROM value WHERE folder_id = :fid")
                 .setParameter("fid", folderId).executeUpdate();
@@ -2333,18 +2611,26 @@ public class ValueService implements ValueServiceInterface {
     @SuppressWarnings("unchecked")
     public List<ValueEntity> getDescendantValues(ValueEntity root){
         // Query IDs only, then load via findMultiple() to hit 2LC
-        List<Number> ids = em.createNativeQuery(
-                """
-                WITH RECURSIVE sourceRecursive (v_id) AS (
-                    SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
-                    UNION
-                    SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr
-                    ON ve.parent_id = sr.v_id
-                )
-                SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id
-                """
-        ).setFlushMode(FlushModeType.COMMIT)
-         .setParameter("rootId", root.id).getResultList();
+        List<Number> ids;
+        if (isRootValue(root)) {
+            ids = em.createNativeQuery("SELECT v.id FROM value v WHERE v.root_id = :rootId")
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("rootId", root.id)
+                    .getResultList();
+        } else {
+            ids = em.createNativeQuery(
+                    """
+                    WITH RECURSIVE sourceRecursive (v_id) AS (
+                        SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
+                        UNION
+                        SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr
+                        ON ve.parent_id = sr.v_id
+                    )
+                    SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id
+                    """
+            ).setFlushMode(FlushModeType.COMMIT)
+             .setParameter("rootId", root.id).getResultList();
+        }
         List<Long> longIds = ids.stream().map(Number::longValue).toList();
         return em.unwrap(Session.class).findMultiple(ValueEntity.class, longIds);
     }
@@ -2449,12 +2735,16 @@ public class ValueService implements ValueServiceInterface {
         List<Long> parentIds = new ArrayList<>(parents.size());
         Long commonParentNodeId = null;
         boolean sameParentNode = true;
+        boolean allRoots = true;
         for (ValueEntity p : parents) {
             if (p == null || p.id == null) continue;
             if (p.node != null && targetNode.id.equals(p.node.getId())) {
                 return true;
             }
             parentIds.add(p.id);
+            if (allRoots && !isRootValue(p)) {
+                allRoots = false;
+            }
             Long pNodeId = p.node != null ? p.node.getId() : null;
             if (commonParentNodeId == null) {
                 commonParentNodeId = pNodeId;
@@ -2499,6 +2789,15 @@ public class ValueService implements ValueServiceInterface {
                 }
             }
             return false;
+        }
+        if (allRoots) {
+            List<?> found = em.createNativeQuery(
+                    "SELECT 1 FROM value v WHERE v.root_id IN (:parentIds) AND v.node_id = :nodeId LIMIT 1")
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("parentIds", parentIds)
+                    .setParameter("nodeId", targetNode.id)
+                    .getResultList();
+            return !found.isEmpty();
         }
         Set<Long> allowedNodeIds = sameParentNode ? computeAllowedNodeIds(commonParentNodeId, List.of(targetNode.id)) : null;
         List<?> found;
@@ -2553,9 +2852,13 @@ public class ValueService implements ValueServiceInterface {
         List<Long> parentIds = new ArrayList<>(parents.size());
         Long commonParentNodeId = null;
         boolean sameParentNode = true;
+        boolean allRoots = true;
         for (ValueEntity p : parents) {
             if (p == null || p.id == null) continue;
             parentIds.add(p.id);
+            if (allRoots && !isRootValue(p)) {
+                allRoots = false;
+            }
             Long pNodeId = p.node != null ? p.node.getId() : null;
             if (commonParentNodeId == null) {
                 commonParentNodeId = pNodeId;
@@ -2638,48 +2941,60 @@ public class ValueService implements ValueServiceInterface {
             }
             return result;
         }
-        Set<Long> allowedNodeIds = sameParentNode ? computeAllowedNodeIds(commonParentNodeId, targetNodeIds) : null;
         List<Object[]> rows;
-        if (allowedNodeIds != null) {
+        if (allRoots) {
             rows = em.createNativeQuery("""
-                    WITH RECURSIVE sourceRecursive (root_vid, v_id) AS (
-                        SELECT ve.parent_id, ve.child_id FROM value_edge ve
-                        JOIN value v ON v.id = ve.child_id
-                        WHERE ve.parent_id IN (:parentIds) AND v.node_id IN (:allowedNodeIds)
-                        UNION
-                        SELECT sr.root_vid, ve.child_id FROM value_edge ve
-                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
-                        JOIN value v ON v.id = ve.child_id
-                        WHERE v.node_id IN (:allowedNodeIds)
-                    )
-                    SELECT sr.root_vid, v.id, v.node_id FROM value v
-                    JOIN sourceRecursive sr ON v.id = sr.v_id
-                    WHERE v.node_id IN (:targetNodeIds)
+                    SELECT v.root_id, v.id, v.node_id FROM value v
+                    WHERE v.root_id IN (:parentIds) AND v.node_id IN (:targetNodeIds)
                     ORDER BY v.idx ASC, v.id ASC
                     """)
                     .setFlushMode(FlushModeType.COMMIT)
                     .setParameter("parentIds", parentIds)
-                    .setParameter("allowedNodeIds", allowedNodeIds)
                     .setParameter("targetNodeIds", targetNodeIds)
                     .getResultList();
         } else {
-            rows = em.createNativeQuery("""
-                    WITH RECURSIVE sourceRecursive (root_vid, v_id) AS (
-                        SELECT ve.parent_id, ve.child_id FROM value_edge ve
-                        WHERE ve.parent_id IN (:parentIds)
-                        UNION
-                        SELECT sr.root_vid, ve.child_id FROM value_edge ve
-                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
-                    )
-                    SELECT sr.root_vid, v.id, v.node_id FROM value v
-                    JOIN sourceRecursive sr ON v.id = sr.v_id
-                    WHERE v.node_id IN (:targetNodeIds)
-                    ORDER BY v.idx ASC, v.id ASC
-                    """)
-                    .setFlushMode(FlushModeType.COMMIT)
-                    .setParameter("parentIds", parentIds)
-                    .setParameter("targetNodeIds", targetNodeIds)
-                    .getResultList();
+            Set<Long> allowedNodeIds = sameParentNode ? computeAllowedNodeIds(commonParentNodeId, targetNodeIds) : null;
+            if (allowedNodeIds != null) {
+                rows = em.createNativeQuery("""
+                        WITH RECURSIVE sourceRecursive (root_vid, v_id) AS (
+                            SELECT ve.parent_id, ve.child_id FROM value_edge ve
+                            JOIN value v ON v.id = ve.child_id
+                            WHERE ve.parent_id IN (:parentIds) AND v.node_id IN (:allowedNodeIds)
+                            UNION
+                            SELECT sr.root_vid, ve.child_id FROM value_edge ve
+                            JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                            JOIN value v ON v.id = ve.child_id
+                            WHERE v.node_id IN (:allowedNodeIds)
+                        )
+                        SELECT sr.root_vid, v.id, v.node_id FROM value v
+                        JOIN sourceRecursive sr ON v.id = sr.v_id
+                        WHERE v.node_id IN (:targetNodeIds)
+                        ORDER BY v.idx ASC, v.id ASC
+                        """)
+                        .setFlushMode(FlushModeType.COMMIT)
+                        .setParameter("parentIds", parentIds)
+                        .setParameter("allowedNodeIds", allowedNodeIds)
+                        .setParameter("targetNodeIds", targetNodeIds)
+                        .getResultList();
+            } else {
+                rows = em.createNativeQuery("""
+                        WITH RECURSIVE sourceRecursive (root_vid, v_id) AS (
+                            SELECT ve.parent_id, ve.child_id FROM value_edge ve
+                            WHERE ve.parent_id IN (:parentIds)
+                            UNION
+                            SELECT sr.root_vid, ve.child_id FROM value_edge ve
+                            JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                        )
+                        SELECT sr.root_vid, v.id, v.node_id FROM value v
+                        JOIN sourceRecursive sr ON v.id = sr.v_id
+                        WHERE v.node_id IN (:targetNodeIds)
+                        ORDER BY v.idx ASC, v.id ASC
+                        """)
+                        .setFlushMode(FlushModeType.COMMIT)
+                        .setParameter("parentIds", parentIds)
+                        .setParameter("targetNodeIds", targetNodeIds)
+                        .getResultList();
+            }
         }
         if (rows.isEmpty()) {
             return Collections.emptyMap();
@@ -2709,15 +3024,93 @@ public class ValueService implements ValueServiceInterface {
         return result;
     }
 
+    @SuppressWarnings("unchecked")
     public HashedLists<JqValue,GroupRangeValue> getRangeValueForDistinctDomainValues(long rangeNodeId, long domainNodeId, JqValue minDomainValue,JqValue maxDomainValue, long fingerprintId, JqValue fingerprintValue, long groupNodeId){
         HashedLists<JqValue,GroupRangeValue> rtrn = new HashedLists<>();
+
+        byte[] fpBytes = JqValues.serializeToBytes(fingerprintValue);
+        if (isRootNodeId(groupNodeId)) {
+            boolean rangeIsRoot = rangeNodeId == groupNodeId;
+            boolean domainIsRoot = domainNodeId == groupNodeId;
+            boolean fpIsRoot = fingerprintId == groupNodeId;
+            String vdRoot = domainIsRoot ? "vd.id" : "vd.root_id";
+            String vrRoot = rangeIsRoot ? "vr.id" : "vr.root_id";
+            String vfRoot = fpIsRoot ? "vf.id" : "vf.root_id";
+            String vdNotNull = domainIsRoot ? "" : " and vd.root_id is not null";
+            String sql = (switch (db.kind()) {
+                case POSTGRESQL -> """
+                    with matched_roots(gid, did, ddata) as materialized (
+                      select VD_ROOT as gid, vd.id as did, vd.data as ddata
+                      from value vd
+                      where vd.node_id = :domainNodeId VD_NOT_NULL
+                        and convert_from(vd.data, 'UTF-8')::jsonb >= convert_from(:minValue, 'UTF-8')::jsonb
+                        and convert_from(vd.data, 'UTF-8')::jsonb <= convert_from(:maxValue, 'UTF-8')::jsonb
+                        and exists (
+                          select 1 from value vf
+                          where vf.node_id = :fingerprintId
+                            and vf.data = :fingerprintValue
+                            and VF_ROOT = VD_ROOT
+                        )
+                    )
+                    select convert_from(mg.ddata, 'UTF-8')::jsonb as ddata,
+                           jsonb_agg(jsonb_build_object('gid', mg.gid, 'did', mg.did, 'rid', vr.id, 'r', convert_from(vr.data, 'UTF-8')::jsonb))
+                    from matched_roots mg
+                    join value vr on VR_ROOT = mg.gid and vr.node_id = :rangeNodeId
+                    group by 1
+                    """;
+                case SQLITE -> """
+                    with matched_roots(gid, did, ddata) as materialized (
+                      select VD_ROOT as gid, vd.id as did, vd.data as ddata
+                      from value vd
+                      where vd.node_id = :domainNodeId VD_NOT_NULL
+                        and json_extract(cast(vd.data as text), '$') >= json_extract(cast(:minValue as text), '$')
+                        and json_extract(cast(vd.data as text), '$') <= json_extract(cast(:maxValue as text), '$')
+                        and exists (
+                          select 1 from value vf
+                          where vf.node_id = :fingerprintId
+                            and vf.data = :fingerprintValue
+                            and VF_ROOT = VD_ROOT
+                        )
+                    )
+                    select case when json_type(json(cast(mg.ddata as text))) in ('integer','real') then json(cast(mg.ddata as text))+0 else json(cast(mg.ddata as text)) end as ddata,
+                           json_group_array(jsonb_object('gid', mg.gid, 'did', mg.did, 'rid', vr.id, 'r', json(cast(vr.data as text))))
+                    from matched_roots mg
+                    join value vr on VR_ROOT = mg.gid and vr.node_id = :rangeNodeId
+                    group by 1
+                    """;
+            })
+                    .replace("VD_ROOT", vdRoot)
+                    .replace("VR_ROOT", vrRoot)
+                    .replace("VF_ROOT", vfRoot)
+                    .replace("VD_NOT_NULL", vdNotNull);
+            var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
+            query
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("rangeNodeId", rangeNodeId)
+                    .setParameter("domainNodeId", domainNodeId)
+                    .setParameter("minValue", JqValues.serializeToBytes(minDomainValue))
+                    .setParameter("maxValue", JqValues.serializeToBytes(maxDomainValue))
+                    .setParameter("fingerprintId", fingerprintId)
+                    .setParameter("fingerprintValue", fpBytes);
+            query.getResultStream().forEach(ary -> {
+                JqValue key = JqValues.parse(ary[0].toString());
+                JqValue datum = JqValues.parse(ary[1].toString());
+                datum.asList().forEach(entry -> {
+                    long groupId = entry.getField("gid").longValue();
+                    long domainId = entry.getField("did").longValue();
+                    long rangeId = entry.getField("rid").longValue();
+                    JqValue value = entry.getField("r");
+                    rtrn.put(key, new GroupRangeValue(groupId, domainId, rangeId, value));
+                });
+            });
+            return rtrn;
+        }
 
         // Start from rangeNodeId (e.g. existing detection values — typically a handful
         // of rows) and walk up to groupNodeId, then narrow by [minValue, maxValue] on
         // domainNodeId BEFORE verifying fingerprintId. This avoids walking up thousands
         // of historical matching fingerprints across multi-schema combiner trees just to
         // find a few detections in the active window.
-        byte[] fpBytes = JqValues.serializeToBytes(fingerprintValue);
         Set<Long> allowedRangeAncNodeIds = computeAllowedAncestorNodeIds(groupNodeId, rangeNodeId);
         Set<Long> allowedDomainDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, domainNodeId);
         Set<Long> allowedFpDescNodeIds = computeAllowedDescendantNodeIds(groupNodeId, fingerprintId);
@@ -2850,8 +3243,10 @@ public class ValueService implements ValueServiceInterface {
             return getRangeValueForDistinctDomainValues(
                     rangeNodeId, domainNodeId, domainValue, fingerprintId, fingerprintValue, groupNodeId, before, after);
         }
-        SeriesKey key = new SeriesKey(rangeNodeId, domainNodeId, fingerprintId, fingerprintValue, groupNodeId);
-        return getOrLoadCachedSeries(key, scope.startCommitCounter(), false).slice(domainValue, before, after);
+        DetectionSeriesGroupKey key = new DetectionSeriesGroupKey(
+                rangeNodeId, domainNodeId, fingerprintId, groupNodeId);
+        return getOrLoadDetectionGroup(key, scope.startCommitCounter())
+                .slice(fingerprintValue, domainValue, before, after);
     }
 
     /**
@@ -2925,7 +3320,11 @@ public class ValueService implements ValueServiceInterface {
         CachedDetectionGroup loaded = null;
         Throwable failure = null;
         try {
-            loaded = loadAllFingerprintsSeriesFromDb(key);
+            if (!hasAnyValueForNode(key.rangeNodeId)) {
+                loaded = new CachedDetectionGroup();
+            } else {
+                loaded = loadAllFingerprintsSeriesFromDb(key);
+            }
         } catch (Throwable t) {
             failure = t;
             throw t;
@@ -2950,6 +3349,7 @@ public class ValueService implements ValueServiceInterface {
                         detectionGroupCache.put(key, loaded);
                         detectionGroupInsertionOrder.add(key);
                         linkDetectionGroupKeyLocked(key);
+                        totalCachedSeriesPoints += loaded.size();
                         evictDetectionGroupsIfOverLimitLocked(key);
                         installed = true;
                     }
@@ -2981,9 +3381,294 @@ public class ValueService implements ValueServiceInterface {
         return JqValues.parse(raw.toString());
     }
 
+    private static LocalDateTime parseTimestampColumn(Object raw) {
+        if (raw == null) {
+            return null;
+        }
+        if (raw instanceof LocalDateTime ldt) {
+            return ldt;
+        }
+        if (raw instanceof java.sql.Timestamp ts) {
+            return ts.toLocalDateTime();
+        }
+        if (raw instanceof Instant inst) {
+            return LocalDateTime.ofInstant(inst, ZoneId.systemDefault());
+        }
+        if (raw instanceof Number num) {
+            return LocalDateTime.ofInstant(Instant.ofEpochMilli(num.longValue()), ZoneId.systemDefault());
+        }
+        String s = raw.toString().trim();
+        if (s.isEmpty()) {
+            return null;
+        }
+        try {
+            return java.sql.Timestamp.valueOf(s).toLocalDateTime();
+        } catch (IllegalArgumentException e) {
+            try {
+                return LocalDateTime.parse(s);
+            } catch (Exception ignored) {
+                return null;
+            }
+        }
+    }
+
+    private CachedNoDomainFpGroup getOrLoadNoDomainFpGroup(
+            NoDomainFpGroupKey key, NodeEntity groupBy, NodeEntity rangeNode, NodeEntity fpNode,
+            long scopeStartCommit) {
+        CachedNoDomainFpGroup cached = noDomainFpGroupCache.get(key);
+        if (cached != null) {
+            return cached;
+        }
+
+        PendingNoDomainFpGroupLoad existingPending;
+        PendingNoDomainFpGroupLoad ownPending = null;
+        long invalidationEpochBefore = 0;
+        long rInvBefore = 0;
+        long gInvBefore = 0;
+        long fInvBefore = 0;
+        synchronized (seriesInstallLock) {
+            cached = noDomainFpGroupCache.get(key);
+            if (cached != null) {
+                return cached;
+            }
+            existingPending = pendingNoDomainFpGroupLoads.get(key);
+            if (existingPending == null) {
+                ownPending = new PendingNoDomainFpGroupLoad();
+                pendingNoDomainFpGroupLoads.put(key, ownPending);
+                linkPendingNoDomainFpGroupKeyLocked(key);
+                activeSeriesLoads.incrementAndGet();
+                invalidationEpochBefore = globalSeriesInvalidationEpoch.get();
+                rInvBefore = nodeInvalidationVersionLocked(key.rangeNodeId);
+                gInvBefore = nodeInvalidationVersionLocked(key.groupNodeId);
+                fInvBefore = nodeInvalidationVersionLocked(key.fingerprintNodeId);
+            }
+        }
+
+        if (existingPending != null) {
+            try {
+                return existingPending.future.get(SINGLE_FLIGHT_WAIT_SECONDS, TimeUnit.SECONDS);
+            } catch (Exception e) {
+                if (e instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+                CachedNoDomainFpGroup retry = noDomainFpGroupCache.get(key);
+                if (retry != null) {
+                    return retry;
+                }
+                return loadNoDomainFpGroupFromDb(key, groupBy, rangeNode, fpNode);
+            }
+        }
+
+        CachedNoDomainFpGroup loaded = null;
+        Throwable failure = null;
+        try {
+            if (!hasAnyValueForNode(key.rangeNodeId)) {
+                loaded = new CachedNoDomainFpGroup();
+            } else {
+                loaded = loadNoDomainFpGroupFromDb(key, groupBy, rangeNode, fpNode);
+            }
+        } catch (Throwable t) {
+            failure = t;
+            throw t;
+        } finally {
+            activeSeriesLoads.decrementAndGet();
+            if (loaded != null) {
+                boolean canInstall = !db.isSQLite() || globalSeriesCommitCounter.get() == scopeStartCommit;
+                synchronized (seriesInstallLock) {
+                    if (pendingNoDomainFpGroupLoads.get(key) == ownPending) {
+                        pendingNoDomainFpGroupLoads.remove(key);
+                        unlinkPendingNoDomainFpGroupKeyLocked(key);
+                    }
+                    boolean installed = false;
+                    if (canInstall
+                            && globalSeriesInvalidationEpoch.get() == invalidationEpochBefore
+                            && nodeInvalidationVersionLocked(key.rangeNodeId) == rInvBefore
+                            && nodeInvalidationVersionLocked(key.groupNodeId) == gInvBefore
+                            && nodeInvalidationVersionLocked(key.fingerprintNodeId) == fInvBefore
+                            && !noDomainFpGroupCache.containsKey(key)) {
+                        ownPending.applyBufferedAndBind(loaded, true);
+                        noDomainFpGroupCache.put(key, loaded);
+                        noDomainFpGroupInsertionOrder.add(key);
+                        linkNoDomainFpGroupKeyLocked(key);
+                        totalCachedNoDomainFpPoints += loaded.size();
+                        evictNoDomainFpGroupsIfOverLimitLocked(key);
+                        installed = true;
+                    }
+                    if (!installed) {
+                        ownPending.applyBufferedAndBind(loaded, false);
+                    }
+                }
+                ownPending.future.complete(loaded);
+            } else {
+                synchronized (seriesInstallLock) {
+                    if (pendingNoDomainFpGroupLoads.get(key) == ownPending) {
+                        pendingNoDomainFpGroupLoads.remove(key);
+                        unlinkPendingNoDomainFpGroupKeyLocked(key);
+                    }
+                }
+                ownPending.future.completeExceptionally(failure != null ? failure : new IllegalStateException("No-domain fingerprint group load failed"));
+            }
+        }
+        return loaded;
+    }
+
+    @SuppressWarnings("unchecked")
+    private CachedNoDomainFpGroup loadNoDomainFpGroupFromDb(
+            NoDomainFpGroupKey key, NodeEntity groupBy, NodeEntity rangeNode, NodeEntity fpNode) {
+        CachedNoDomainFpGroup group = new CachedNoDomainFpGroup();
+        if (groupBy.type() == NodeType.ROOT) {
+            boolean rangeIsRoot = rangeNode.type() == NodeType.ROOT || key.rangeNodeId == key.groupNodeId;
+            boolean fpIsRoot = fpNode.type() == NodeType.ROOT || key.fingerprintNodeId == key.groupNodeId;
+            String vrRoot = rangeIsRoot ? "vr.id" : "vr.root_id";
+            String vfRoot = fpIsRoot ? "vf.id" : "vf.root_id";
+            String vrNotNull = rangeIsRoot ? "" : " and vr.root_id is not null";
+            String sql = ("""
+                    select vf.data, vr.created_at, vr.id, vr.root_id, vr.data
+                    from value vr
+                    join value vf on VF_ROOT = VR_ROOT and vf.node_id = :fingerprintId
+                    where vr.node_id = :rangeNodeId VR_NOT_NULL
+                      and vf.data is not null
+                    """)
+                    .replace("VR_ROOT", vrRoot)
+                    .replace("VF_ROOT", vfRoot)
+                    .replace("VR_NOT_NULL", vrNotNull);
+            var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
+            query
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("rangeNodeId", key.rangeNodeId)
+                    .setParameter("fingerprintId", key.fingerprintNodeId);
+            query.getResultStream().forEach(row -> {
+                if (row[0] == null) return;
+                JqValue fpVal = parseRawValueColumn(row[0]);
+                LocalDateTime createdAt = parseTimestampColumn(row[1]);
+                long rid = ((Number) row[2]).longValue();
+                Long rootId = row[3] != null ? ((Number) row[3]).longValue() : null;
+                JqValue rangeData = row[4] != null ? parseRawValueColumn(row[4]) : null;
+                group.addIfAbsent(fpVal, createdAt, rid, rootId, rangeData);
+            });
+            return group;
+        }
+
+        boolean directDetectionParent = isDetectionNodeId(key.rangeNodeId);
+        Set<Long> allowedRangeAncNodeIds = directDetectionParent ? null : computeAllowedAncestorNodeIds(key.groupNodeId, key.rangeNodeId);
+        Set<Long> allowedFpDescNodeIds = computeAllowedDescendantNodeIds(key.groupNodeId, key.fingerprintNodeId);
+        String rangeAncFilter = allowedRangeAncNodeIds != null ? " and v.node_id in (:allowedRangeAncNodeIds)" : "";
+        String fpDescWhere = key.fingerprintNodeId == key.groupNodeId
+                ? "where 1 = 0"
+                : (allowedFpDescNodeIds != null ? "where v.node_id in (:allowedFpDescNodeIds)" : "");
+        String groupRangesCte = directDetectionParent
+                ? """
+                with recursive group_ranges(gid, gnid, rid, rcreated) as materialized (
+                  select g.id, g.node_id, v.id, v.created_at
+                  from value v
+                  join value_edge ve on ve.child_id = v.id
+                  join value g on g.id = ve.parent_id
+                  where v.node_id = :rangeNodeId and g.node_id = :groupNodeId
+                ),
+                """
+                : ("""
+                with recursive range_ancestors(vid, nid, rid, rcreated) as (
+                  select v.id, v.node_id, v.id, v.created_at
+                  from value v where v.node_id = :rangeNodeId
+                  union
+                  select v.id, v.node_id, a.rid, a.rcreated
+                  from value v join value_edge ve on v.id = ve.parent_id join range_ancestors a on a.vid = ve.child_id
+                  where a.nid <> :groupNodeId RANGE_ANC_FILTER
+                ),
+                group_ranges(gid, gnid, rid, rcreated) as materialized (
+                  select vid, nid, rid, rcreated from range_ancestors where nid = :groupNodeId
+                ),
+                """).replace("RANGE_ANC_FILTER", rangeAncFilter);
+        String sql = (groupRangesCte + """
+                fp_desc(vid, nid, gid) as (
+                  select gid, gnid, gid from group_ranges
+                  union
+                  select v.id, v.node_id, f.gid
+                  from value v join value_edge ve on v.id = ve.child_id join fp_desc f on f.vid = ve.parent_id
+                  FP_DESC_WHERE
+                )
+                select vf.data, gr.rcreated, gr.rid, vr.root_id, vr.data
+                from group_ranges gr
+                join fp_desc f on f.gid = gr.gid and f.nid = :fingerprintId
+                join value vf on vf.id = f.vid and vf.node_id = :fingerprintId
+                join value vr on vr.id = gr.rid and vr.node_id = :rangeNodeId
+                where vf.data is not null
+                """)
+                .replace("FP_DESC_WHERE", fpDescWhere);
+        var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
+        query
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("rangeNodeId", key.rangeNodeId)
+                .setParameter("fingerprintId", key.fingerprintNodeId)
+                .setParameter("groupNodeId", key.groupNodeId);
+        if (allowedRangeAncNodeIds != null) {
+            query.setParameter("allowedRangeAncNodeIds", allowedRangeAncNodeIds);
+        }
+        if (key.fingerprintNodeId != key.groupNodeId && allowedFpDescNodeIds != null) {
+            query.setParameter("allowedFpDescNodeIds", allowedFpDescNodeIds);
+        }
+        query.getResultStream().forEach(row -> {
+            if (row[0] == null) return;
+            JqValue fpVal = parseRawValueColumn(row[0]);
+            LocalDateTime createdAt = parseTimestampColumn(row[1]);
+            long rid = ((Number) row[2]).longValue();
+            Long rootId = row[3] != null ? ((Number) row[3]).longValue() : null;
+            JqValue rangeData = row[4] != null ? parseRawValueColumn(row[4]) : null;
+            group.addIfAbsent(fpVal, createdAt, rid, rootId, rangeData);
+        });
+        return group;
+    }
+
     @SuppressWarnings("unchecked")
     private CachedDetectionGroup loadAllFingerprintsSeriesFromDb(DetectionSeriesGroupKey key) {
-        Set<Long> allowedRangeAncNodeIds = computeAllowedAncestorNodeIds(key.groupNodeId, key.rangeNodeId);
+        if (isRootNodeId(key.groupNodeId)) {
+            boolean rangeIsRoot = key.rangeNodeId == key.groupNodeId;
+            boolean domainIsRoot = key.domainNodeId == key.groupNodeId;
+            boolean fpIsRoot = key.fingerprintNodeId == key.groupNodeId;
+            String vrRoot = rangeIsRoot ? "vr.id" : "vr.root_id";
+            String vdRoot = domainIsRoot ? "vd.id" : "vd.root_id";
+            String vfRoot = fpIsRoot ? "vf.id" : "vf.root_id";
+            String vrNotNull = rangeIsRoot ? "" : " and vr.root_id is not null";
+            String sql = ("""
+                select vf.data as fp_data,
+                       vd.data as dom_data,
+                       VR_ROOT as gid,
+                       vd.id as did,
+                       vr.id as rid,
+                       vr.data as range_data
+                from value vr
+                join value vd on VD_ROOT = VR_ROOT and vd.node_id = :domainNodeId
+                join value vf on VF_ROOT = VR_ROOT and vf.node_id = :fingerprintId
+                where vr.node_id = :rangeNodeId VR_NOT_NULL
+                  and vf.data is not null and vd.data is not null
+                """)
+                    .replace("VR_ROOT", vrRoot)
+                    .replace("VD_ROOT", vdRoot)
+                    .replace("VF_ROOT", vfRoot)
+                    .replace("VR_NOT_NULL", vrNotNull);
+            var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
+            query
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("rangeNodeId", key.rangeNodeId)
+                    .setParameter("domainNodeId", key.domainNodeId)
+                    .setParameter("fingerprintId", key.fingerprintNodeId);
+            CachedDetectionGroup group = new CachedDetectionGroup();
+            query.getResultStream().forEach(row -> {
+                if (row[0] == null || row[1] == null) {
+                    return;
+                }
+                JqValue fpVal = parseRawValueColumn(row[0]);
+                JqValue domVal = parseRawValueColumn(row[1]);
+                long gid = ((Number) row[2]).longValue();
+                long did = ((Number) row[3]).longValue();
+                long rid = ((Number) row[4]).longValue();
+                JqValue rangeVal = parseRawValueColumn(row[5]);
+                group.addIfAbsent(fpVal, domVal, new GroupRangeValue(gid, did, rid, rangeVal));
+            });
+            return group;
+        }
+        boolean directDetectionParent = isDetectionNodeId(key.rangeNodeId);
+        Set<Long> allowedRangeAncNodeIds = directDetectionParent ? null : computeAllowedAncestorNodeIds(key.groupNodeId, key.rangeNodeId);
         Set<Long> allowedFpDescNodeIds = computeAllowedDescendantNodeIds(key.groupNodeId, key.fingerprintNodeId);
         Set<Long> allowedDomainDescNodeIds = computeAllowedDescendantNodeIds(key.groupNodeId, key.domainNodeId);
 
@@ -2995,7 +3680,19 @@ public class ValueService implements ValueServiceInterface {
                 ? "where 1 = 0"
                 : (allowedDomainDescNodeIds != null ? "where v.node_id in (:allowedDomainDescNodeIds)" : "");
 
-        String sql = ("""
+        // Detection values (rd/ft/ed/sd) store their groupBy value as a direct value_edge parent,
+        // avoiding a 16-node-ID recursive range_ancestors walk across the full value table.
+        String groupRangesCte = directDetectionParent
+                ? """
+            with recursive group_ranges(gid, gnid, rid) as materialized (
+              select g.id, g.node_id, v.id
+              from value v
+              join value_edge ve on ve.child_id = v.id
+              join value g on g.id = ve.parent_id
+              where v.node_id = :rangeNodeId and g.node_id = :groupNodeId
+            ),
+            """
+                : ("""
             with recursive range_ancestors(vid, nid, rid) as (
               select v.id, v.node_id, v.id
               from value v where v.node_id = :rangeNodeId
@@ -3007,6 +3704,9 @@ public class ValueService implements ValueServiceInterface {
             group_ranges(gid, gnid, rid) as materialized (
               select vid, nid, rid from range_ancestors where nid = :groupNodeId
             ),
+            """).replace("RANGE_ANC_FILTER", rangeAncFilter);
+
+        String sql = (groupRangesCte + """
             fp_desc(vid, nid, gid) as (
               select gid, gnid, gid from group_ranges
               union
@@ -3035,7 +3735,6 @@ public class ValueService implements ValueServiceInterface {
             join value vr on vr.id = gr.rid and vr.node_id = :rangeNodeId
             where vf.data is not null and vd.data is not null
             """)
-                .replace("RANGE_ANC_FILTER", rangeAncFilter)
                 .replace("FP_DESC_WHERE", fpDescWhere)
                 .replace("DOMAIN_DESC_WHERE", domainDescWhere);
 
@@ -3072,108 +3771,9 @@ public class ValueService implements ValueServiceInterface {
         return group;
     }
 
-    private CachedSeries getOrLoadCachedSeries(SeriesKey key, long scopeStartCommit, boolean preferRangeFirst) {
-        CachedSeries cached = seriesCache.get(key);
-        if (cached != null) {
-            return cached;
-        }
-
-        PendingSeriesLoad existingPending;
-        PendingSeriesLoad ownPending = null;
-        long invalidationEpochBefore = 0;
-        long rInvBefore = 0;
-        long dInvBefore = 0;
-        long fInvBefore = 0;
-        long gInvBefore = 0;
-        synchronized (seriesInstallLock) {
-            cached = seriesCache.get(key);
-            if (cached != null) {
-                return cached;
-            }
-            existingPending = pendingSeriesLoads.get(key);
-            if (existingPending == null) {
-                ownPending = new PendingSeriesLoad();
-                pendingSeriesLoads.put(key, ownPending);
-                linkPendingSeriesKeyLocked(key);
-                activeSeriesLoads.incrementAndGet();
-                invalidationEpochBefore = globalSeriesInvalidationEpoch.get();
-                rInvBefore = nodeInvalidationVersionLocked(key.rangeNodeId);
-                dInvBefore = nodeInvalidationVersionLocked(key.domainNodeId);
-                fInvBefore = nodeInvalidationVersionLocked(key.fingerprintNodeId);
-                gInvBefore = nodeInvalidationVersionLocked(key.groupNodeId);
-            }
-        }
-
-        if (existingPending != null) {
-            try {
-                return existingPending.future.get(SINGLE_FLIGHT_WAIT_SECONDS, TimeUnit.SECONDS);
-            } catch (Exception e) {
-                if (e instanceof InterruptedException) {
-                    Thread.currentThread().interrupt();
-                }
-                CachedSeries retry = seriesCache.get(key);
-                if (retry != null) {
-                    return retry;
-                }
-                return loadFullSeriesFromDb(key, preferRangeFirst);
-            }
-        }
-
-        CachedSeries loaded = null;
-        Throwable failure = null;
-        try {
-            loaded = loadFullSeriesFromDb(key, preferRangeFirst);
-        } catch (Throwable t) {
-            failure = t;
-            throw t;
-        } finally {
-            activeSeriesLoads.decrementAndGet();
-            if (loaded != null) {
-                boolean canInstall = !db.isSQLite() || globalSeriesCommitCounter.get() == scopeStartCommit;
-                synchronized (seriesInstallLock) {
-                    if (pendingSeriesLoads.get(key) == ownPending) {
-                        pendingSeriesLoads.remove(key);
-                        unlinkPendingSeriesKeyLocked(key);
-                    }
-                    boolean installed = false;
-                    if (canInstall
-                            && globalSeriesInvalidationEpoch.get() == invalidationEpochBefore
-                            && nodeInvalidationVersionLocked(key.rangeNodeId) == rInvBefore
-                            && nodeInvalidationVersionLocked(key.domainNodeId) == dInvBefore
-                            && nodeInvalidationVersionLocked(key.fingerprintNodeId) == fInvBefore
-                            && nodeInvalidationVersionLocked(key.groupNodeId) == gInvBefore
-                            && !seriesCache.containsKey(key)) {
-                        ownPending.applyBufferedAndBind(loaded, true);
-                        seriesCache.put(key, loaded);
-                        seriesInsertionOrder.add(key);
-                        linkSeriesKeyLocked(key.rangeNodeId, key);
-                        linkSeriesKeyLocked(key.domainNodeId, key);
-                        linkSeriesKeyLocked(key.fingerprintNodeId, key);
-                        linkSeriesKeyLocked(key.groupNodeId, key);
-                        totalCachedSeriesPoints += loaded.size();
-                        evictSeriesIfOverLimitLocked(key);
-                        installed = true;
-                    }
-                    if (!installed) {
-                        ownPending.applyBufferedAndBind(loaded, false);
-                    }
-                }
-                ownPending.future.complete(loaded);
-            } else {
-                synchronized (seriesInstallLock) {
-                    if (pendingSeriesLoads.get(key) == ownPending) {
-                        pendingSeriesLoads.remove(key);
-                        unlinkPendingSeriesKeyLocked(key);
-                    }
-                }
-                ownPending.future.completeExceptionally(failure != null ? failure : new IllegalStateException("Series load failed"));
-            }
-        }
-        return loaded;
-    }
-
     private record DomainSeriesQueryPlan(
             String cteSql,
+            boolean rootDirect,
             boolean rangeFirst,
             Set<Long> allowedRangeAncNodeIds,
             Set<Long> allowedFpDescNodeIds,
@@ -3189,6 +3789,36 @@ public class ValueService implements ValueServiceInterface {
 
     private DomainSeriesQueryPlan buildDomainGroupedSeriesPlan(
             long rangeNodeId, long domainNodeId, long fingerprintId, long groupNodeId, boolean preferRangeFirst) {
+        if (isRootNodeId(groupNodeId)) {
+            boolean rangeIsRoot = rangeNodeId == groupNodeId;
+            boolean domainIsRoot = domainNodeId == groupNodeId;
+            boolean fpIsRoot = fingerprintId == groupNodeId;
+            String vrRoot = rangeIsRoot ? "vr.id" : "vr.root_id";
+            String vdRoot = domainIsRoot ? "vd.id" : "vd.root_id";
+            String vfRoot = fpIsRoot ? "vf.id" : "vf.root_id";
+            String vfNotNull = fpIsRoot ? "" : " and vf.root_id is not null";
+            String cteSql = ("""
+                with matched_roots(gid) as materialized (
+                  select distinct VF_ROOT
+                  from value vf
+                  where vf.node_id = :fingerprintId and vf.data = :fingerprintValue VF_NOT_NULL
+                ),
+                domain_grouped(domain, data) as materialized (
+                  select /*START_SORTABLE_DATA*/ convert_from(vd.data,'UTF-8')::jsonb /*END_SORTABLE_DATA*/ as domain,
+                         jsonb_agg(jsonb_build_object('gid', mr.gid, 'did', vd.id, 'rid', vr.id, 'r', /*START_RANGE_DATA*/ convert_from(vr.data,'UTF-8')::jsonb /*END_RANGE_DATA*/))
+                  from matched_roots mr
+                  join value vd on VD_ROOT = mr.gid and vd.node_id = :domainNodeId
+                  join value vr on VR_ROOT = mr.gid and vr.node_id = :rangeNodeId
+                  where vd.data is not null
+                  group by 1
+                )
+                """)
+                    .replace("VR_ROOT", vrRoot)
+                    .replace("VD_ROOT", vdRoot)
+                    .replace("VF_ROOT", vfRoot)
+                    .replace("VF_NOT_NULL", vfNotNull);
+            return new DomainSeriesQueryPlan(cteSql, true, false, null, null, null, null, null);
+        }
         Set<Long> allowedFpAncNodeIds = computeAllowedAncestorNodeIds(groupNodeId, fingerprintId);
         Set<Long> allowedRangeAncNodeIds = computeAllowedAncestorNodeIds(groupNodeId, rangeNodeId);
         // When the range node has strictly fewer ancestor node types to groupNodeId than the
@@ -3256,7 +3886,7 @@ public class ValueService implements ValueServiceInterface {
                     .replace("RANGE_ANC_FILTER", rangeAncFilter)
                     .replace("FP_DESC_WHERE", fpDescWhere)
                     .replace("DOMAIN_DESC_WHERE", domainDescWhere);
-            return new DomainSeriesQueryPlan(cteSql, true,
+            return new DomainSeriesQueryPlan(cteSql, false, true,
                     allowedRangeAncNodeIds, allowedFpDescNodeIds, allowedDomainDescNodeIds, null, null);
         }
 
@@ -3292,7 +3922,7 @@ public class ValueService implements ValueServiceInterface {
              group by 1
             )
             """).replace("ANC_FILTER", ancFilter).replace("DESC_WHERE", descWhere);
-        return new DomainSeriesQueryPlan(cteSql, false,
+        return new DomainSeriesQueryPlan(cteSql, false, false,
                 null, null, null, allowedFpAncNodeIds, allowedDescNodeIds);
     }
 
@@ -3322,8 +3952,11 @@ public class ValueService implements ValueServiceInterface {
                 .setParameter("rangeNodeId", rangeNodeId)
                 .setParameter("domainNodeId", domainNodeId)
                 .setParameter("fingerprintId", fingerprintId)
-                .setParameter("fingerprintValue", fpBytes)
-                .setParameter("groupNodeId", groupNodeId);
+                .setParameter("fingerprintValue", fpBytes);
+        if (plan.rootDirect()) {
+            return;
+        }
+        query.setParameter("groupNodeId", groupNodeId);
         if (plan.rangeFirst()) {
             query.setParameter("allowedRangeAncNodeIds", plan.allowedRangeAncNodeIds());
             if (fingerprintId != groupNodeId && plan.allowedFpDescNodeIds() != null) {
@@ -3340,36 +3973,6 @@ public class ValueService implements ValueServiceInterface {
                 query.setParameter("allowedDescNodeIds", plan.allowedDescNodeIds());
             }
         }
-    }
-
-    @SuppressWarnings("unchecked")
-    private CachedSeries loadFullSeriesFromDb(SeriesKey key, boolean preferRangeFirst) {
-        byte[] fpBytes = JqValues.serializeToBytes(key.fingerprintValue);
-        DomainSeriesQueryPlan plan = buildDomainGroupedSeriesPlan(
-                key.rangeNodeId, key.domainNodeId, key.fingerprintNodeId, key.groupNodeId, preferRangeFirst);
-        String sql = plan.cteSql() + "\nselect domain, data from domain_grouped order by domain asc";
-        if (db.isSQLite()) {
-            sql = adaptDomainSeriesSqlForSqlite(sql);
-        }
-        var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
-        bindDomainSeriesPlanParameters(query, plan,
-                key.rangeNodeId, key.domainNodeId, key.fingerprintNodeId, fpBytes, key.groupNodeId);
-        CachedSeries series = new CachedSeries();
-        query.getResultStream().forEach(ary -> {
-            if (ary[0] == null || ary[1] == null) {
-                return;
-            }
-            JqValue domainKey = JqValues.parse(ary[0].toString());
-            JqValue datum = JqValues.parse(ary[1].toString());
-            datum.asList().forEach(entry -> {
-                long groupId = entry.getField("gid").longValue();
-                long domainId = entry.getField("did").longValue();
-                long rangeId = entry.getField("rid").longValue();
-                JqValue value = entry.getField("r");
-                series.addIfAbsent(domainKey, new GroupRangeValue(groupId, domainId, rangeId, value));
-            });
-        });
-        return series;
     }
 
     /**
@@ -3441,7 +4044,159 @@ public class ValueService implements ValueServiceInterface {
     public List<ValueEntity> findMatchingFingerprint(NodeEntity rangeNode, NodeEntity groupBy, ValueEntity fingerprint, NodeEntity domainNode, ValueEntity domainValue, ValueEntity ancestorValue,int limit,int offset,boolean preceedingValues){
 
         assert rangeNode!=null && groupBy!=null && fingerprint!=null;
+        // Fast path 1: write-through single-flight in-memory cache for Work-scoped
+        // no-domain queries (handles both groupBy=root and groupBy=dataset without
+        // repeated recursive CTEs or EAGER sources cascades on evicted ancestors).
+        if (domainNode == null && domainValue == null && ancestorValue == null
+                && fingerprint.data != null
+                && rangeNode.id != null && groupBy.id != null
+                && fingerprint.node != null && fingerprint.node.id != null) {
+            WorkExecutionScope scope = workExecutionScope.get();
+            if (scope != null) {
+                NoDomainFpGroupKey key = new NoDomainFpGroupKey(rangeNode.id, groupBy.id, fingerprint.node.id);
+                List<OrderedValueEntry> entries = getOrLoadNoDomainFpGroup(
+                        key, groupBy, rangeNode, fingerprint.node, scope.startCommitCounter())
+                        .sliceEntries(fingerprint.data, limit, offset, preceedingValues);
+                if (entries.isEmpty()) {
+                    return List.of();
+                }
+                List<ValueEntity> rtrn = new ArrayList<>(entries.size());
+                for (OrderedValueEntry e : entries) {
+                    ValueEntity v = new ValueEntity();
+                    v.id = e.id();
+                    v.node = rangeNode;
+                    v.rootId = e.rootId();
+                    v.data = e.data();
+                    rtrn.add(v);
+                }
+                return rtrn;
+            }
+        }
+
         byte[] fpBytes = JqValues.serializeToBytes(fingerprint.data);
+        boolean ancestorIsRoot = ancestorValue != null && isRootValue(ancestorValue);
+        boolean fpIsRoot = fingerprint.node != null && (fingerprint.node.type() == NodeType.ROOT || fingerprint.node.id.equals(groupBy.id));
+        // Fast path 2: when groupBy is RootNode, eliminate ancestor/sorter/descendant
+        // recursive CTEs via direct indexed joins on value.root_id.
+        if (groupBy.type() == NodeType.ROOT && (ancestorValue == null || (ancestorIsRoot && !fpIsRoot))) {
+            boolean rangeIsRoot = rangeNode.type() == NodeType.ROOT || rangeNode.id.equals(groupBy.id);
+            String vrRoot = rangeIsRoot ? "vr.id" : "vr.root_id";
+            String vfRoot = fpIsRoot ? "vf.id" : "vf.root_id";
+            String vrNotNull = rangeIsRoot ? "" : " and vr.root_id is not null";
+            String ancFilterSql = ancestorIsRoot ? " and " + vrRoot + " = :ancestorValueId" : "";
+            String sql;
+            if (domainValue != null || domainNode != null) {
+                NodeEntity sortNode = domainValue != null ? domainValue.node : domainNode;
+                boolean sortIsRoot = sortNode.type() == NodeType.ROOT || sortNode.id.equals(groupBy.id);
+                String vsRoot = sortIsRoot ? "vs.id" : "vs.root_id";
+                String vsNotNull = sortIsRoot ? "" : " and vs.root_id is not null";
+                String domainValueComp = switch (db.kind()) {
+                    case SQLITE -> " and json_extract(CAST(vs.data AS TEXT), '$') GTLT json_extract(CAST(:domain AS TEXT), '$')";
+                    case POSTGRESQL -> " and convert_from(vs.data, 'UTF-8')::jsonb GTLT convert_from(:domain, 'UTF-8')::jsonb";
+                };
+                String dataToSortable = switch (db.kind()) {
+                    case POSTGRESQL -> "convert_from(vs.data, 'UTF-8')::jsonb";
+                    case SQLITE -> "json_extract(CAST(vs.data AS TEXT), '$')";
+                };
+                sql = ("""
+                        with sorter(root_id, sortable) as (
+                            select distinct VS_ROOT, DATA_TO_SORTABLE
+                            from value vs
+                            where vs.node_id = :sortId VS_NOT_NULL DOMAIN_VALUE_COMP
+                        )
+                        select vr.id
+                        from value vr
+                        join sorter s on s.root_id = VR_ROOT
+                        where vr.node_id = :sourceId VR_NOT_NULL ANC_ROOT_FILTER
+                          and exists (
+                              select 1 from value vf
+                              where vf.node_id = :nodeId
+                                and vf.data = :fingerprint
+                                and VF_ROOT = VR_ROOT
+                          )
+                        order by s.sortable ORDER_DIRECTION, vr.created_at ORDER_DIRECTION, vr.id ORDER_DIRECTION
+                        """)
+                        .replace("VS_ROOT", vsRoot)
+                        .replace("VS_NOT_NULL", vsNotNull)
+                        .replace("DATA_TO_SORTABLE", dataToSortable)
+                        .replace("DOMAIN_VALUE_COMP", domainValue != null ? domainValueComp : "")
+                        .replace("VR_ROOT", vrRoot)
+                        .replace("VR_NOT_NULL", vrNotNull)
+                        .replace("VF_ROOT", vfRoot)
+                        .replace("ANC_ROOT_FILTER", ancFilterSql);
+            } else {
+                sql = ("""
+                        select vr.id
+                        from value vr
+                        where vr.node_id = :sourceId VR_NOT_NULL ANC_ROOT_FILTER
+                          and exists (
+                              select 1 from value vf
+                              where vf.node_id = :nodeId
+                                and vf.data = :fingerprint
+                                and VF_ROOT = VR_ROOT
+                          )
+                        order by vr.created_at ORDER_DIRECTION, vr.id ORDER_DIRECTION
+                        """)
+                        .replace("VR_ROOT", vrRoot)
+                        .replace("VR_NOT_NULL", vrNotNull)
+                        .replace("VF_ROOT", vfRoot)
+                        .replace("ANC_ROOT_FILTER", ancFilterSql);
+            }
+            sql = sql
+                    .replace("GTLT", preceedingValues ? "<=" : ">=")
+                    .replace("ORDER_DIRECTION", preceedingValues ? "desc" : "asc");
+            if (offset > 0) {
+                sql += " offset :offset";
+            }
+            if (limit > 0) {
+                sql += " limit :limit";
+            }
+            @SuppressWarnings("unchecked")
+            var query = (NativeQuery<Number>) em.createNativeQuery(sql);
+            query
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("nodeId", fingerprint.node.id)
+                    .setParameter("fingerprint", fpBytes)
+                    .setParameter("sourceId", rangeNode.id);
+            if (ancestorIsRoot) {
+                query.setParameter("ancestorValueId", ancestorValue.id);
+            }
+            if (domainValue != null) {
+                query
+                        .setParameter("sortId", domainValue.node.id)
+                        .setParameter("domain", JqValues.serializeToBytes(domainValue.data));
+            } else if (domainNode != null) {
+                query.setParameter("sortId", domainNode.id);
+            }
+            if (offset > 0) {
+                query.setParameter("offset", offset);
+            }
+            if (limit > 0) {
+                query.setParameter("limit", limit);
+            }
+            List<Long> orderedIds = query.getResultList().stream()
+                    .map(Number::longValue).toList();
+            if (orderedIds.isEmpty()) {
+                return List.of();
+            }
+            Session session = em.unwrap(Session.class);
+            Map<Long, ValueEntity> byId = new HashMap<>(orderedIds.size() * 2);
+            for (ValueEntity ve : session.findMultiple(ValueEntity.class, orderedIds)) {
+                if (ve != null) {
+                    byId.put(ve.getId(), ve);
+                }
+            }
+            List<ValueEntity> rtrn = new ArrayList<>(orderedIds.size());
+            for (Long id : orderedIds) {
+                ValueEntity ve = byId.get(id);
+                if (ve != null) rtrn.add(ve);
+            }
+            if (preceedingValues) {
+                rtrn = rtrn.reversed();
+            }
+            return rtrn;
+        }
+
         Set<Long> allowedAncNodeIds = computeAllowedAncestorNodeIds(groupBy.id, fingerprint.node.id);
         Set<Long> allowedDescNodeIds = computeAllowedDescendantNodeIds(groupBy.id, rangeNode.id);
         Long sortNodeId = domainValue != null ? domainValue.node.id : (domainNode != null ? domainNode.id : null);
@@ -3451,8 +4206,9 @@ public class ValueService implements ValueServiceInterface {
         String sortAncFilter = allowedSortAncNodeIds != null ? " and v.node_id in (:allowedSortAncNodeIds)" : "";
         String descWhere = allowedDescNodeIds != null ? " where v.node_id in (:allowedDescNodeIds)" : "";
 
+        boolean needAncestorCte = ancestorValue != null && !ancestorIsRoot;
         String sql = "";
-        if(ancestorValue!=null){
+        if(needAncestorCte){
             sql +=
                 """
                 with recursive valueDescendants(vid) as (
@@ -3462,6 +4218,11 @@ public class ValueService implements ValueServiceInterface {
                 ),
                 """;
         }
+        String valueAncestorCriteria = ancestorValue == null
+                ? ""
+                : (ancestorIsRoot
+                        ? " and v.root_id = :ancestorValueId"
+                        : " and exists ( select 1 from valueDescendants where vid = v.id)");
         // BYTEA equality — fingerprints are built deterministically by the same
         // code path, so byte-level equality matches semantic equality
         sql = sql +
@@ -3476,8 +4237,8 @@ public class ValueService implements ValueServiceInterface {
                     ),
                     """;
         sql = sql
-                .replace("ANCESTOR_PREFIX",ancestorValue==null?"with recursive":"")
-                .replace("VALUE_ANCESTOR_CRITERIA",ancestorValue==null?"":" and exists ( select 1 from valueDescendants where vid = v.id)")
+                .replace("ANCESTOR_PREFIX", needAncestorCte ? "" : "with recursive")
+                .replace("VALUE_ANCESTOR_CRITERIA", valueAncestorCriteria)
                 .replace("ANC_FILTER", ancFilter);
 
         if(domainValue!=null || domainNode!=null) { //we have a sortable domain value
@@ -3608,6 +4369,67 @@ public class ValueService implements ValueServiceInterface {
 
     @SuppressWarnings("unchecked")
     public List<ValueEntity> getAncestor(ValueEntity value, NodeEntity node){
+        if (value == null || value.id == null || node == null || node.id == null) {
+            return List.of();
+        }
+        if (value.node != null && node.id.equals(value.node.getId())) {
+            ValueEntity managed = em.find(ValueEntity.class, value.id);
+            return managed != null ? List.of(managed) : List.of(value);
+        }
+        if (node.type() == NodeType.ROOT && value.rootId != null) {
+            ValueEntity rootVal = em.find(ValueEntity.class, value.rootId);
+            if (rootVal != null && rootVal.node != null && node.id.equals(rootVal.node.getId())) {
+                return List.of(rootVal);
+            }
+            return List.of();
+        }
+        // Fast path for in-flight values: walk in-memory UploadContext edges if all
+        // ancestors stay inside the upload context (avoids recursive CTE during Work).
+        UploadContext ctx = uploadByValueId.get(value.id);
+        if (ctx != null && !ctx.invalidated) {
+            InFlightValue start = ctx.byValueId.get(value.id);
+            if (start != null) {
+                if (start.nodeId == node.id) {
+                    ValueEntity managed = em.find(ValueEntity.class, start.id);
+                    return managed != null ? List.of(managed) : List.of();
+                }
+                List<Long> matchedIds = null;
+                boolean complete = true;
+                ArrayDeque<Long> queue = new ArrayDeque<>(4);
+                Set<Long> visited = new HashSet<>();
+                for (long pid : start.sourceIds) {
+                    if (visited.add(pid)) {
+                        queue.add(pid);
+                    }
+                }
+                while (!queue.isEmpty()) {
+                    long vid = queue.poll();
+                    InFlightValue iv = ctx.byValueId.get(vid);
+                    if (iv == null) {
+                        complete = false;
+                        break;
+                    }
+                    if (iv.nodeId == node.id) {
+                        if (matchedIds == null) {
+                            matchedIds = new ArrayList<>(2);
+                        }
+                        matchedIds.add(iv.id);
+                    } else {
+                        for (long pid : iv.sourceIds) {
+                            if (visited.add(pid)) {
+                                queue.add(pid);
+                            }
+                        }
+                    }
+                }
+                if (complete) {
+                    if (matchedIds == null || matchedIds.isEmpty()) {
+                        return List.of();
+                    }
+                    return em.unwrap(Session.class).findMultiple(ValueEntity.class, matchedIds);
+                }
+            }
+        }
         // Query IDs only, then load via findMultiple() to hit 2LC
         List<Number> ids = em.createNativeQuery("""
             with recursive ancestor(vid) as (
@@ -3750,43 +4572,21 @@ public class ValueService implements ValueServiceInterface {
     }
 
     private String chartAncestorSql() {
-        // Strategy: two separate ancestor queries (one per node), joined in Java by root_id.
-        // Each query walks UP from the node's values to the root values via value_edge.
-        // This avoids the expensive CTE-to-CTE join in SQL (~30ms per query vs 6s+ for joined CTEs).
+        // Direct indexed scan on value(node_id, root_id, id) using denormalized root_id.
+        // Every non-root value with a RootNode ancestor stores its root value ID in root_id,
+        // eliminating recursive value_edge walks for chart alignment.
         return switch (db.kind()) {
             case POSTGRESQL -> """
-                WITH RECURSIVE ancestors(vid, root_id) AS (
-                    SELECT v.id, ve.parent_id
-                    FROM value v JOIN value_edge ve ON v.id = ve.child_id
-                    WHERE v.node_id = :nodeId
-                    UNION
-                    SELECT a.vid, ve.parent_id
-                    FROM ancestors a JOIN value_edge ve ON a.root_id = ve.child_id
-                )
-                SELECT DISTINCT ON (a.root_id) a.root_id, convert_from(v.data, 'UTF-8')::jsonb
-                FROM ancestors a
-                JOIN value v ON v.id = a.vid
-                JOIN value rv ON rv.id = a.root_id
-                JOIN node n ON n.id = rv.node_id
-                WHERE n.type = 'root'
-                ORDER BY a.root_id, a.vid
+                SELECT DISTINCT ON (v.root_id) v.root_id, convert_from(v.data, 'UTF-8')::jsonb
+                FROM value v
+                WHERE v.node_id = :nodeId AND v.root_id IS NOT NULL
+                ORDER BY v.root_id, v.id
                 """;
             case SQLITE -> """
-                WITH RECURSIVE ancestors(vid, root_id) AS (
-                    SELECT v.id, ve.parent_id
-                    FROM value v JOIN value_edge ve ON v.id = ve.child_id
-                    WHERE v.node_id = :nodeId
-                    UNION
-                    SELECT a.vid, ve.parent_id
-                    FROM ancestors a JOIN value_edge ve ON a.root_id = ve.child_id
-                )
-                SELECT a.root_id, CAST(v.data AS TEXT), MIN(a.vid)
-                FROM ancestors a
-                JOIN value v ON v.id = a.vid
-                JOIN value rv ON rv.id = a.root_id
-                JOIN node n ON n.id = rv.node_id
-                WHERE n.type = 'root'
-                GROUP BY a.root_id
+                SELECT v.root_id, CAST(v.data AS TEXT), MIN(v.id)
+                FROM value v
+                WHERE v.node_id = :nodeId AND v.root_id IS NOT NULL
+                GROUP BY v.root_id
                 """;
         };
     }
@@ -3924,22 +4724,18 @@ public class ValueService implements ValueServiceInterface {
             return Map.of();
         }
         List<Object[]> rows = em.createNativeQuery("""
-                WITH RECURSIVE up(start_id, vid) AS (
-                    SELECT v.id, v.id FROM value v WHERE v.id IN (:ids)
-                    UNION
-                    SELECT up.start_id, ve.parent_id
-                    FROM up JOIN value_edge ve ON ve.child_id = up.vid
-                )
-                SELECT DISTINCT up.start_id, up.vid FROM up
-                JOIN value v ON v.id = up.vid
+                SELECT v.id, COALESCE(v.root_id, CASE WHEN n.type = 'root' THEN v.id END)
+                FROM value v
                 JOIN node n ON n.id = v.node_id
-                WHERE n.type = 'root'
+                WHERE v.id IN (:ids)
                 """)
                 .setParameter("ids", List.copyOf(valueIds))
                 .getResultList();
-        Map<Long, Long> roots = new HashMap<>();
+        Map<Long, Long> roots = new HashMap<>(rows.size() * 2);
         for (Object[] row : rows) {
-            roots.putIfAbsent(((Number) row[0]).longValue(), ((Number) row[1]).longValue());
+            if (row[1] != null) {
+                roots.put(((Number) row[0]).longValue(), ((Number) row[1]).longValue());
+            }
         }
         return roots;
     }
@@ -4035,10 +4831,16 @@ public class ValueService implements ValueServiceInterface {
             }
         }
 
-        String filter = !nodeFilter.isEmpty() || !fingerPrintWhere.isEmpty() ? "where "+ nodeFilter + (!nodeFilter.isEmpty() && !fingerPrintWhere.isEmpty() ? " and " : "" ) + fingerPrintWhere : "";
-        String queryStr = (switch (db.kind()) {
-            case SQLITE ->
+        boolean directRootTree = valueId == null && nodeId != null && isRootNodeId(nodeId);
+        String treeCte = directRootTree
+                ? """
+                with tree(id,root_id) as (
+                    select v.id, v.root_id
+                        from value v
+                        where v.root_id in (select r.id from value r where r.node_id = :nodeId)
+                ),
                 """
+                : """
                 with recursive ANCESTOR_CTE tree(id,root_id) as (
                     select ve.child_id,ve.parent_id as root_id
                         from value_edge ve
@@ -4047,6 +4849,11 @@ public class ValueService implements ValueServiceInterface {
                     select ve.child_id,t.root_id
                         from value_edge ve join tree t on ve.parent_id = t.id
                 ),
+                """;
+        String filter = !nodeFilter.isEmpty() || !fingerPrintWhere.isEmpty() ? "where "+ nodeFilter + (!nodeFilter.isEmpty() && !fingerPrintWhere.isEmpty() ? " and " : "" ) + fingerPrintWhere : "";
+        String queryStr = (treeCte + switch (db.kind()) {
+            case SQLITE ->
+                """
                 SORT_CTE
                 bynode as (
                     select v.node_id,t.root_id,json_group_array(json(CAST(v.data AS TEXT))) as data
@@ -4057,14 +4864,6 @@ public class ValueService implements ValueServiceInterface {
                 """;
             case POSTGRESQL ->
                 """
-                with recursive ANCESTOR_CTE tree(id,root_id) as (
-                    select ve.child_id,ve.parent_id as root_id
-                        from value_edge ve
-                        where ve.parent_id in (select id from value where node_id = :nodeId) ANCESTOR_FILTER
-                    union
-                    select ve.child_id,t.root_id
-                        from value_edge ve join tree t on ve.parent_id = t.id
-                ),
                 SORT_CTE
                 bynode as (
                     select v.node_id,t.root_id,jsonb_agg(convert_from(v.data, 'UTF-8')::jsonb) as data
@@ -4103,16 +4902,18 @@ public class ValueService implements ValueServiceInterface {
     @Transactional
     public List<Value> getNodeDescendantValues(Long nodeId){
         CycleAvoidingContext cycleContext = new CycleAvoidingContext();
-        return em.unwrap(Session.class).createNativeQuery(
-                """
+        String sql = (nodeId != null && isRootNodeId(nodeId))
+                ? "SELECT v.* FROM value v WHERE v.root_id IN (SELECT r.id FROM value r WHERE r.node_id = :nodeId)"
+                : """
                 WITH RECURSIVE sourceRecursive (v_id) AS (
                      SELECT ve.child_id from value_edge ve where ve.parent_id in (select v.id from value v where v.node_id = :nodeId)
                      UNION
                      SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
                 )
                 SELECT v.* FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id
-                """, ValueEntity.class
-        ).setFlushMode(FlushModeType.COMMIT)
+                """;
+        return em.unwrap(Session.class).createNativeQuery(sql, ValueEntity.class)
+         .setFlushMode(FlushModeType.COMMIT)
          .setParameter("nodeId",nodeId).getResultStream().map(entity -> apiMapper.toValue(entity, cycleContext)).toList();
     }
 
@@ -4299,44 +5100,52 @@ public class ValueService implements ValueServiceInterface {
     private List<ValueEntity> getDescendantValuesFromDb(ValueEntity root, NodeEntity node) {
         // Query only IDs (skip JSONB data), then batch-load via findMultiple() to hit 2LC.
         // findMultiple() issues a single batched query for any cache misses.
-        Set<Long> allowedNodeIds = computeAllowedNodeIds(root, List.of(node.id));
         List<Number> ids;
-        if (allowedNodeIds != null) {
-            // Pruned UNION CTE: only expands nodes on ancestor paths to target node
-            ids = em.createNativeQuery(
-                    """
-                    WITH RECURSIVE sourceRecursive (v_id) AS (
-                        SELECT ve.child_id FROM value_edge ve
-                        JOIN value v ON v.id = ve.child_id
-                        WHERE ve.parent_id = :rootId AND v.node_id IN (:allowedNodeIds)
-                        UNION
-                        SELECT ve.child_id FROM value_edge ve
-                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
-                        JOIN value v ON v.id = ve.child_id
-                        WHERE v.node_id IN (:allowedNodeIds)
-                    )
-                    SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId
-                    """
-            ).setFlushMode(FlushModeType.COMMIT)
-             .setParameter("rootId", root.id)
-             .setParameter("nodeId", node.id)
-             .setParameter("allowedNodeIds", allowedNodeIds)
-             .getResultList();
+        if (isRootValue(root)) {
+            ids = em.createNativeQuery("SELECT v.id FROM value v WHERE v.root_id = :rootId AND v.node_id = :nodeId")
+                    .setFlushMode(FlushModeType.COMMIT)
+                    .setParameter("rootId", root.id)
+                    .setParameter("nodeId", node.id)
+                    .getResultList();
         } else {
-            ids = em.createNativeQuery(
-                    """
-                    WITH RECURSIVE sourceRecursive (v_id) AS (
-                        SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
-                        UNION
-                        SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr
-                        ON ve.parent_id = sr.v_id
-                    )
-                    SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId
-                    """
-            ).setFlushMode(FlushModeType.COMMIT)
-             .setParameter("rootId", root.id)
-             .setParameter("nodeId", node.id)
-             .getResultList();
+            Set<Long> allowedNodeIds = computeAllowedNodeIds(root, List.of(node.id));
+            if (allowedNodeIds != null) {
+                // Pruned UNION CTE: only expands nodes on ancestor paths to target node
+                ids = em.createNativeQuery(
+                        """
+                        WITH RECURSIVE sourceRecursive (v_id) AS (
+                            SELECT ve.child_id FROM value_edge ve
+                            JOIN value v ON v.id = ve.child_id
+                            WHERE ve.parent_id = :rootId AND v.node_id IN (:allowedNodeIds)
+                            UNION
+                            SELECT ve.child_id FROM value_edge ve
+                            JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                            JOIN value v ON v.id = ve.child_id
+                            WHERE v.node_id IN (:allowedNodeIds)
+                        )
+                        SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId
+                        """
+                ).setFlushMode(FlushModeType.COMMIT)
+                 .setParameter("rootId", root.id)
+                 .setParameter("nodeId", node.id)
+                 .setParameter("allowedNodeIds", allowedNodeIds)
+                 .getResultList();
+            } else {
+                ids = em.createNativeQuery(
+                        """
+                        WITH RECURSIVE sourceRecursive (v_id) AS (
+                            SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
+                            UNION
+                            SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr
+                            ON ve.parent_id = sr.v_id
+                        )
+                        SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id = :nodeId
+                        """
+                ).setFlushMode(FlushModeType.COMMIT)
+                 .setParameter("rootId", root.id)
+                 .setParameter("nodeId", node.id)
+                 .getResultList();
+            }
         }
         List<Long> longIds = ids.stream().map(Number::longValue).toList();
         return em.unwrap(Session.class).findMultiple(ValueEntity.class, longIds);
@@ -4353,9 +5162,9 @@ public class ValueService implements ValueServiceInterface {
         if(nodeId.isEmpty()){
             return getAllDescendants(rootValueId);
         }
-        @SuppressWarnings("unchecked")
-        List<Long> ids =  em.unwrap(Session.class).createNativeQuery(
-                """
+        String sql = isRootValueId(rootValueId)
+                ? "SELECT v.id FROM value v WHERE v.root_id = :rootId AND v.node_id IN :nodeId"
+                : """
                     WITH RECURSIVE sourceRecursive (v_id) AS (
                     SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
                     UNION
@@ -4363,9 +5172,10 @@ public class ValueService implements ValueServiceInterface {
                     ON ve.parent_id = sr.v_id
                 )
                 SELECT v.id FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id in :nodeId
-                """,Long.class
-        ).setFlushMode(FlushModeType.COMMIT)
-         .setParameter("rootId", rootValueId).setParameter("nodeId",nodeId)
+                """;
+        List<Long> ids =  em.unwrap(Session.class).createNativeQuery(sql, Long.class)
+                .setFlushMode(FlushModeType.COMMIT)
+                .setParameter("rootId", rootValueId).setParameter("nodeId",nodeId)
                 .getResultStream().toList();
         CycleAvoidingContext ctx = new CycleAvoidingContext();
         return toValuesWithEphemeralAndPayloads(
@@ -4407,7 +5217,14 @@ public class ValueService implements ValueServiceInterface {
 
     @SuppressWarnings("unchecked")
     private List<Value> loadDetectionDescendantsFromDb(long rootValueId) {
-        List<Number> ids = em.createNativeQuery("""
+        String sql = isRootValueId(rootValueId)
+                ? """
+                SELECT v.id
+                FROM value v
+                JOIN node n ON v.node_id = n.id
+                WHERE v.root_id = :rootId
+                  AND n.type IN """ + NodeService.DETECTION_NODES
+                : """
                 WITH RECURSIVE descendants(vid) AS (
                     SELECT ve.child_id FROM value_edge ve WHERE ve.parent_id = :rootId
                     UNION
@@ -4417,7 +5234,8 @@ public class ValueService implements ValueServiceInterface {
                 FROM value v
                 JOIN node n ON v.node_id = n.id
                 JOIN descendants d ON v.id = d.vid
-                WHERE n.type IN """ + NodeService.DETECTION_NODES)
+                WHERE n.type IN """ + NodeService.DETECTION_NODES;
+        List<Number> ids = em.createNativeQuery(sql)
                 .setFlushMode(FlushModeType.COMMIT)
                 .setParameter("rootId", rootValueId)
                 .getResultList();
@@ -4501,42 +5319,54 @@ public class ValueService implements ValueServiceInterface {
         // Query only IDs + node_id (skip JSONB data column transfer).
         // Batch-load entities via findMultiple() which hits the 2LC and issues
         // a single batched query for any cache misses.
-        Set<Long> allowedNodeIds = computeAllowedNodeIds(root, nodeIds);
         List<Object[]> rows;
-        if (allowedNodeIds != null) {
+        if (isRootValue(root)) {
             rows = em.createNativeQuery("""
-                    WITH RECURSIVE sourceRecursive (v_id) AS (
-                        SELECT ve.child_id FROM value_edge ve
-                        JOIN value v ON v.id = ve.child_id
-                        WHERE ve.parent_id = :rootId AND v.node_id IN (:allowedNodeIds)
-                        UNION
-                        SELECT ve.child_id FROM value_edge ve
-                        JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
-                        JOIN value v ON v.id = ve.child_id
-                        WHERE v.node_id IN (:allowedNodeIds)
-                    )
-                    SELECT v.id, v.node_id, v.idx FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id IN (:nodeIds)
+                    SELECT v.id, v.node_id, v.idx FROM value v
+                    WHERE v.root_id = :rootId AND v.node_id IN (:nodeIds)
                     ORDER BY v.idx asc
                     """)
                     .setFlushMode(FlushModeType.COMMIT)
                     .setParameter("rootId", root.id)
                     .setParameter("nodeIds", nodeIds)
-                    .setParameter("allowedNodeIds", allowedNodeIds)
                     .getResultList();
         } else {
-            rows = em.createNativeQuery("""
-                    WITH RECURSIVE sourceRecursive (v_id) AS (
-                        SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
-                        UNION
-                        SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
-                    )
-                    SELECT v.id, v.node_id, v.idx FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id IN (:nodeIds)
-                    ORDER BY v.idx asc
-                    """)
-                    .setFlushMode(FlushModeType.COMMIT)
-                    .setParameter("rootId", root.id)
-                    .setParameter("nodeIds", nodeIds)
-                    .getResultList();
+            Set<Long> allowedNodeIds = computeAllowedNodeIds(root, nodeIds);
+            if (allowedNodeIds != null) {
+                rows = em.createNativeQuery("""
+                        WITH RECURSIVE sourceRecursive (v_id) AS (
+                            SELECT ve.child_id FROM value_edge ve
+                            JOIN value v ON v.id = ve.child_id
+                            WHERE ve.parent_id = :rootId AND v.node_id IN (:allowedNodeIds)
+                            UNION
+                            SELECT ve.child_id FROM value_edge ve
+                            JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                            JOIN value v ON v.id = ve.child_id
+                            WHERE v.node_id IN (:allowedNodeIds)
+                        )
+                        SELECT v.id, v.node_id, v.idx FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id IN (:nodeIds)
+                        ORDER BY v.idx asc
+                        """)
+                        .setFlushMode(FlushModeType.COMMIT)
+                        .setParameter("rootId", root.id)
+                        .setParameter("nodeIds", nodeIds)
+                        .setParameter("allowedNodeIds", allowedNodeIds)
+                        .getResultList();
+            } else {
+                rows = em.createNativeQuery("""
+                        WITH RECURSIVE sourceRecursive (v_id) AS (
+                            SELECT ve.child_id from value_edge ve where ve.parent_id = :rootId
+                            UNION
+                            SELECT ve.child_id from value_edge ve JOIN sourceRecursive sr ON ve.parent_id = sr.v_id
+                        )
+                        SELECT v.id, v.node_id, v.idx FROM value v JOIN sourceRecursive sr ON v.id = sr.v_id WHERE v.node_id IN (:nodeIds)
+                        ORDER BY v.idx asc
+                        """)
+                        .setFlushMode(FlushModeType.COMMIT)
+                        .setParameter("rootId", root.id)
+                        .setParameter("nodeIds", nodeIds)
+                        .getResultList();
+            }
         }
         // Collect all value IDs and their node mappings
         List<Long> valueIds = new ArrayList<>(rows.size());
@@ -4735,15 +5565,16 @@ public class ValueService implements ValueServiceInterface {
     @Transactional
     @SuppressWarnings("unchecked")
     public int nullifyEphemeralData(long rootValueId) {
-        String filterClause = """
+        boolean rootDirect = isRootValueId(rootValueId);
+        String filterClause = rootDirect ? "" : """
             WITH RECURSIVE descendants (v_id) AS (
                 SELECT ve.child_id FROM value_edge ve WHERE ve.parent_id = :rootId
                 UNION
                 SELECT ve.child_id FROM value_edge ve JOIN descendants d ON ve.parent_id = d.v_id
             )
             """;
-        String whereClause = """
-            WHERE id IN (SELECT v_id FROM descendants)
+        String scopePredicate = rootDirect ? "WHERE root_id = :rootId" : "WHERE id IN (SELECT v_id FROM descendants)";
+        String whereClause = (scopePredicate + """
               AND node_id IN (
                 SELECT id FROM node WHERE
                    (ephemeral = 'DISCARD'
@@ -4766,7 +5597,7 @@ public class ValueService implements ValueServiceInterface {
                   )
               )
               AND data IS NOT NULL
-            """.replaceAll("ROOT_OR_ANALYSIS_NODES", NodeService.ROOT_OR_ANALYSIS_NODES)
+            """).replaceAll("ROOT_OR_ANALYSIS_NODES", NodeService.ROOT_OR_ANALYSIS_NODES)
                .replaceAll("ANALYSIS_NODES", NodeService.ANALYSIS_NODES)
                .replaceAll("DETECTION_NODES", NodeService.DETECTION_NODES);
 
@@ -4822,7 +5653,21 @@ public class ValueService implements ValueServiceInterface {
             }
             return evicted;
         }
-        List<Number> ids = em.createNativeQuery("""
+        String evictSql = (isRootValueId(rootValueId)
+                ? """
+            SELECT v.id
+            FROM value v
+            JOIN node n ON n.id = v.node_id
+            WHERE v.root_id = :rootId
+              AND n.type NOT IN ANALYSIS_NODES
+              AND NOT EXISTS (
+                SELECT 1 FROM node_edge ne
+                JOIN node det ON det.id = ne.child_id
+                WHERE ne.parent_id = n.id
+                  AND (det.type = 'fp' OR (det.type IN DETECTION_NODES AND (ne.idx IS NULL OR ne.idx <> 1)))
+              )
+            """
+                : """
             WITH RECURSIVE descendants (v_id) AS (
                 SELECT ve.child_id FROM value_edge ve WHERE ve.parent_id = :rootId
                 UNION
@@ -4839,8 +5684,9 @@ public class ValueService implements ValueServiceInterface {
                 WHERE ne.parent_id = n.id
                   AND (det.type = 'fp' OR (det.type IN DETECTION_NODES AND (ne.idx IS NULL OR ne.idx <> 1)))
               )
-            """.replaceAll("ANALYSIS_NODES", NodeService.ANALYSIS_NODES)
-               .replaceAll("DETECTION_NODES", NodeService.DETECTION_NODES))
+            """).replaceAll("ANALYSIS_NODES", NodeService.ANALYSIS_NODES)
+               .replaceAll("DETECTION_NODES", NodeService.DETECTION_NODES);
+        List<Number> ids = em.createNativeQuery(evictSql)
                 .setFlushMode(FlushModeType.COMMIT)
                 .setParameter("rootId", rootValueId)
                 .getResultList();

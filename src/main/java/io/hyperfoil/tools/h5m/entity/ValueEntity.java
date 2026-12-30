@@ -1,26 +1,26 @@
 package io.hyperfoil.tools.h5m.entity;
 
+import io.hyperfoil.tools.h5m.api.NodeType;
 import io.hyperfoil.tools.jjq.value.JqValue;
 import io.quarkus.hibernate.orm.panache.PanacheEntityBase;
 import io.quarkus.runtime.annotations.RegisterForReflection;
 import jakarta.persistence.*;
 import jakarta.validation.constraints.NotNull;
-import org.hibernate.annotations.BatchSize;
 import org.hibernate.annotations.Cache;
 import org.hibernate.annotations.CacheConcurrencyStrategy;
-import org.hibernate.annotations.CreationTimestamp;
 import org.hibernate.annotations.Immutable;
 import io.hyperfoil.tools.jjq.jakarta.JqValueColumn;
 import org.hibernate.annotations.NativeGenerator;
 
 import java.time.LocalDateTime;
+import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.stream.Collectors;
 
 @Entity(name = "value")
 @Table(indexes = {
-    @Index(name = "idx_value_node_id", columnList = "node_id"),
-    @Index(name = "idx_value_folder_id", columnList = "folder_id")
+    @Index(name = "idx_value_node_root", columnList = "node_id, root_id, id"),
+    @Index(name = "idx_value_root_node", columnList = "root_id, node_id")
 })
 @Immutable
 @Cacheable
@@ -46,16 +46,20 @@ public class ValueEntity extends PanacheEntityBase {
     @ManyToOne(fetch = FetchType.LAZY)
     public FolderEntity folder;
 
-    @CreationTimestamp
+    /**
+     * Denormalized upload root value ID for all derived values ({@code NULL} on root
+     * values themselves and on orphan values with no {@link io.hyperfoil.tools.h5m.entity.node.RootNode}
+     * ancestor). Allows root-scoped queries, chart alignment, ephemeral cleanup, and
+     * root-grouped change detection to use direct indexed scans instead of recursive
+     * {@code value_edge} CTEs.
+     */
+    @Column(name = "root_id")
+    public Long rootId;
+
     @Column(updatable = false) // updatable = false ensures it's set only once
     private LocalDateTime createdAt;
 
-    private LocalDateTime lastUpdated;
-
-
     public LocalDateTime getCreatedAt() {return createdAt;}
-
-    public  LocalDateTime getLastUpdated() {return lastUpdated;}
 
     public Long getId(){return id;}
 
@@ -65,8 +69,7 @@ public class ValueEntity extends PanacheEntityBase {
             name="value_edge",
             joinColumns = @JoinColumn(name = "child_id"),
             inverseJoinColumns = @JoinColumn(name = "parent_id"),
-            uniqueConstraints = @UniqueConstraint(columnNames = {"child_id", "parent_id"}),
-            indexes = @Index(name = "idx_value_edge_parent", columnList = "parent_id, child_id")
+            indexes = @Index(name = "idx_value_edge_parent", columnList = "parent_id, child_id", unique = true)
     )
     @OrderColumn(name = "idx")
     @Cache(usage = CacheConcurrencyStrategy.READ_ONLY)
@@ -104,10 +107,38 @@ public class ValueEntity extends PanacheEntityBase {
         return prefix+suffix;
     }
 
-    @PreUpdate
+    @Override
+    public void persist() {
+        if (this.rootId == null && this.sources != null && !this.sources.isEmpty()) {
+            // Ensure transient sources (relying on CascadeType.PERSIST) receive their IDs
+            // before @PrePersist derives rootId for this entity.
+            for (ValueEntity src : this.sources) {
+                if (src != null && src.id == null) {
+                    src.persist();
+                }
+            }
+        }
+        super.persist();
+    }
+
     @PrePersist
-    public void preUpdate() {
-        this.lastUpdated =  LocalDateTime.now();
+    public void prePersist() {
+        if (this.createdAt == null) {
+            this.createdAt = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
+        }
+        if (this.rootId == null && this.sources != null && !this.sources.isEmpty()) {
+            for (ValueEntity src : this.sources) {
+                if (src == null) continue;
+                if (src.rootId != null) {
+                    this.rootId = src.rootId;
+                    break;
+                }
+                if (src.id != null && src.node != null && src.node.type() == NodeType.ROOT) {
+                    this.rootId = src.id;
+                    break;
+                }
+            }
+        }
     }
 
     public List<ValueEntity> getSources() {return this.sources;}
