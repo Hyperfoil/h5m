@@ -1534,6 +1534,7 @@ public class RecalculateWorkQueueTest {
             try {
                 ValueEntity root3 = valueService.byId(r3);
                 sampleFp = valueService.getDescendantValues(root3, fpNode).getFirst();
+                assertNotNull(sampleFp.data, "Initialize lazy fp data before counting cache-hit SQL");
                 List<ValueEntity> rootAnc = valueService.getAncestor(sampleFp, rootNode);
                 assertEquals(1, rootAnc.size());
                 assertEquals(r3, rootAnc.getFirst().id, "getAncestor(fp, rootNode) must resolve r3 via root_id");
@@ -1568,6 +1569,7 @@ public class RecalculateWorkQueueTest {
             tm.begin();
             try {
                 ValueEntity fpEntity = valueService.byId(sampleFp.id);
+                assertNotNull(fpEntity.data, "Initialize lazy fp data before counting cache-hit SQL");
                 stats.clear();
                 valueService.beginWorkSeriesScope(valueService.currentSeriesCommitCounter());
                 try {

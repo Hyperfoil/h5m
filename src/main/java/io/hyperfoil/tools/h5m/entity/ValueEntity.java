@@ -94,6 +94,7 @@ public class ValueEntity extends PanacheEntityBase {
         this.folder = folder;
         this.node = node;
         this.data = data;
+        deriveRootId();
     }
 
     @RegisterForReflection
@@ -121,11 +122,12 @@ public class ValueEntity extends PanacheEntityBase {
         super.persist();
     }
 
-    @PrePersist
-    public void prePersist() {
-        if (this.createdAt == null) {
-            this.createdAt = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
-        }
+    /**
+     * Populates {@link #rootId} from {@link #sources} if not already set. Called eagerly
+     * when sources are assigned (so {@code EntityManager.merge()} sees {@code rootId}
+     * before merging the {@code @ManyToMany sources} collection) and again in {@link #prePersist()}.
+     */
+    public void deriveRootId() {
         if (this.rootId == null && this.sources != null && !this.sources.isEmpty()) {
             for (ValueEntity src : this.sources) {
                 if (src == null) continue;
@@ -139,6 +141,14 @@ public class ValueEntity extends PanacheEntityBase {
                 }
             }
         }
+    }
+
+    @PrePersist
+    public void prePersist() {
+        if (this.createdAt == null) {
+            this.createdAt = LocalDateTime.now().truncatedTo(ChronoUnit.MICROS);
+        }
+        deriveRootId();
     }
 
     public List<ValueEntity> getSources() {return this.sources;}

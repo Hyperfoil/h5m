@@ -786,6 +786,7 @@ public class NodeService implements NodeServiceInterface {
                                     long id = groupId.getAsLong();
                                     ValueEntity groupValue = valueService.byId(id);
                                     changeValue.sources = List.of(groupValue);
+                                    changeValue.deriveRootId();
                                 }else{
                                     //this should not happen, how would there not be a groupId?
                                 }
@@ -833,6 +834,7 @@ public class NodeService implements NodeServiceInterface {
                             List<ValueEntity> foundParents = valueService.getAncestor(fingerprintValue, groupBy);
                             if (foundParents.size() == 1) {
                                 changeValue.sources = foundParents;
+                                changeValue.deriveRootId();
                             }
                             rtrn.add(changeValue);
                         }
@@ -960,6 +962,7 @@ public class NodeService implements NodeServiceInterface {
                         List<ValueEntity> foundParents = valueService.getAncestor(fingerprintValue, groupBy);
                         if (foundParents.size() == 1) {
                             changeValue.sources = foundParents;
+                            changeValue.deriveRootId();
                         }
                         rtrn.add(changeValue);
                     }
@@ -1121,6 +1124,7 @@ public class NodeService implements NodeServiceInterface {
                     List<ValueEntity> foundParents = valueService.getAncestor(fingerprintValue, groupBy);
                     if (foundParents.size() == 1) {
                         changeValue.sources = foundParents;
+                        changeValue.deriveRootId();
                     }
                     rtrn.add(changeValue);
                 }
@@ -1227,6 +1231,7 @@ public class NodeService implements NodeServiceInterface {
                         List<ValueEntity> foundParents = valueService.getAncestor(fingerprintValue, groupBy);
                         if (foundParents.size() == 1) {
                             changeValue.sources = foundParents;
+                            changeValue.deriveRootId();
                         }
                         rtrn.add(changeValue);
                     }
@@ -1277,12 +1282,14 @@ public class NodeService implements NodeServiceInterface {
                     ValueEntity newValue = new ValueEntity(null,node,entry);
                     newValue.idx=i;
                     newValue.sources = List.of(v);
+                    newValue.deriveRootId();
                     rtrn.add(newValue);
                 }
             }else{
                 ValueEntity newValue = new ValueEntity(null,node,v.data);
                 newValue.idx=0;
                 newValue.sources = List.of(v);
+                newValue.deriveRootId();
                 rtrn.add(newValue);
             }
         }
@@ -1315,6 +1322,7 @@ public class NodeService implements NodeServiceInterface {
             newValue.node = node;
             newValue.data = result;
             newValue.sources = node.sources.stream().filter(n->sourceValues.containsKey(n.getId())).map(n -> sourceValues.get(n.getId())).collect(Collectors.toList());
+            newValue.deriveRootId();
             return List.of(newValue);
 
         } catch (JsonataException e) {
@@ -1400,6 +1408,7 @@ public class NodeService implements NodeServiceInterface {
                         newValue.node = node;
                         newValue.data = data;
                         newValue.sources = node.sources.stream().filter(n->sourceValues.containsKey(n.getId())).map(n -> sourceValues.get(n.getId())).collect(Collectors.toList());
+                        newValue.deriveRootId();
                         rtrn.add(newValue);
                     }else{
                         Log.debugf("null data from value %s from node=%s", resolvedValue, node.name);
@@ -1473,6 +1482,7 @@ public class NodeService implements NodeServiceInterface {
         newValue.node = node;
         newValue.data = fpBuilder.build();
         newValue.sources = node.sources.stream().filter(n->sourceValues.containsKey(n.getId())).map(n -> sourceValues.get(n.getId())).collect(Collectors.toList());
+        newValue.deriveRootId();
         return List.of(newValue);
     }
     public JqValue createNamedFingerprintValue(NodeEntity node,JqObject value){
@@ -1570,6 +1580,7 @@ public class NodeService implements NodeServiceInterface {
                             .filter(n -> sourceValues.containsKey(n.getId()))
                             .map(n -> sourceValues.get(n.getId()))
                             .collect(Collectors.toList());
+                    newValue.deriveRootId();
                     rtrn.add(newValue);
                 }
             }

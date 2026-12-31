@@ -3516,6 +3516,10 @@ public class ValueService implements ValueServiceInterface {
     private CachedNoDomainFpGroup loadNoDomainFpGroupFromDb(
             NoDomainFpGroupKey key, NodeEntity groupBy, NodeEntity rangeNode, NodeEntity fpNode) {
         CachedNoDomainFpGroup group = new CachedNoDomainFpGroup();
+        // SQLite JDBC does not implement ResultSet.getBlob() for raw BYTEA/BLOB columns in
+        // native Object[] queries; cast to TEXT on SQLite while keeping raw BYTEA on PostgreSQL.
+        String vfDataExpr = db.isSQLite() ? "CAST(vf.data AS TEXT)" : "vf.data";
+        String vrDataExpr = db.isSQLite() ? "CAST(vr.data AS TEXT)" : "vr.data";
         if (groupBy.type() == NodeType.ROOT) {
             boolean rangeIsRoot = rangeNode.type() == NodeType.ROOT || key.rangeNodeId == key.groupNodeId;
             boolean fpIsRoot = fpNode.type() == NodeType.ROOT || key.fingerprintNodeId == key.groupNodeId;
@@ -3523,12 +3527,14 @@ public class ValueService implements ValueServiceInterface {
             String vfRoot = fpIsRoot ? "vf.id" : "vf.root_id";
             String vrNotNull = rangeIsRoot ? "" : " and vr.root_id is not null";
             String sql = ("""
-                    select vf.data, vr.created_at, vr.id, vr.root_id, vr.data
+                    select VF_DATA, vr.created_at, vr.id, vr.root_id, VR_DATA
                     from value vr
                     join value vf on VF_ROOT = VR_ROOT and vf.node_id = :fingerprintId
                     where vr.node_id = :rangeNodeId VR_NOT_NULL
                       and vf.data is not null
                     """)
+                    .replace("VF_DATA", vfDataExpr)
+                    .replace("VR_DATA", vrDataExpr)
                     .replace("VR_ROOT", vrRoot)
                     .replace("VF_ROOT", vfRoot)
                     .replace("VR_NOT_NULL", vrNotNull);
@@ -3587,13 +3593,15 @@ public class ValueService implements ValueServiceInterface {
                   from value v join value_edge ve on v.id = ve.child_id join fp_desc f on f.vid = ve.parent_id
                   FP_DESC_WHERE
                 )
-                select vf.data, gr.rcreated, gr.rid, vr.root_id, vr.data
+                select VF_DATA, gr.rcreated, gr.rid, vr.root_id, VR_DATA
                 from group_ranges gr
                 join fp_desc f on f.gid = gr.gid and f.nid = :fingerprintId
                 join value vf on vf.id = f.vid and vf.node_id = :fingerprintId
                 join value vr on vr.id = gr.rid and vr.node_id = :rangeNodeId
                 where vf.data is not null
                 """)
+                .replace("VF_DATA", vfDataExpr)
+                .replace("VR_DATA", vrDataExpr)
                 .replace("FP_DESC_WHERE", fpDescWhere);
         var query = (NativeQuery<Object[]>) em.createNativeQuery(sql);
         query
@@ -3621,6 +3629,11 @@ public class ValueService implements ValueServiceInterface {
 
     @SuppressWarnings("unchecked")
     private CachedDetectionGroup loadAllFingerprintsSeriesFromDb(DetectionSeriesGroupKey key) {
+        // SQLite JDBC does not implement ResultSet.getBlob() for raw BYTEA/BLOB columns in
+        // native Object[] queries; cast to TEXT on SQLite while keeping raw BYTEA on PostgreSQL.
+        String vfDataExpr = db.isSQLite() ? "CAST(vf.data AS TEXT)" : "vf.data";
+        String vdDataExpr = db.isSQLite() ? "CAST(vd.data AS TEXT)" : "vd.data";
+        String vrDataExpr = db.isSQLite() ? "CAST(vr.data AS TEXT)" : "vr.data";
         if (isRootNodeId(key.groupNodeId)) {
             boolean rangeIsRoot = key.rangeNodeId == key.groupNodeId;
             boolean domainIsRoot = key.domainNodeId == key.groupNodeId;
@@ -3630,18 +3643,21 @@ public class ValueService implements ValueServiceInterface {
             String vfRoot = fpIsRoot ? "vf.id" : "vf.root_id";
             String vrNotNull = rangeIsRoot ? "" : " and vr.root_id is not null";
             String sql = ("""
-                select vf.data as fp_data,
-                       vd.data as dom_data,
+                select VF_DATA as fp_data,
+                       VD_DATA as dom_data,
                        VR_ROOT as gid,
                        vd.id as did,
                        vr.id as rid,
-                       vr.data as range_data
+                       VR_DATA as range_data
                 from value vr
                 join value vd on VD_ROOT = VR_ROOT and vd.node_id = :domainNodeId
                 join value vf on VF_ROOT = VR_ROOT and vf.node_id = :fingerprintId
                 where vr.node_id = :rangeNodeId VR_NOT_NULL
                   and vf.data is not null and vd.data is not null
                 """)
+                    .replace("VF_DATA", vfDataExpr)
+                    .replace("VD_DATA", vdDataExpr)
+                    .replace("VR_DATA", vrDataExpr)
                     .replace("VR_ROOT", vrRoot)
                     .replace("VD_ROOT", vdRoot)
                     .replace("VF_ROOT", vfRoot)
@@ -3721,12 +3737,12 @@ public class ValueService implements ValueServiceInterface {
               from value v join value_edge ve on v.id = ve.child_id join domain_desc d on d.vid = ve.parent_id
               DOMAIN_DESC_WHERE
             )
-            select vf.data as fp_data,
-                   vd.data as dom_data,
+            select VF_DATA as fp_data,
+                   VD_DATA as dom_data,
                    gr.gid,
                    d.vid as did,
                    gr.rid,
-                   vr.data as range_data
+                   VR_DATA as range_data
             from group_ranges gr
             join fp_desc f on f.gid = gr.gid and f.nid = :fingerprintId
             join value vf on vf.id = f.vid and vf.node_id = :fingerprintId
@@ -3735,6 +3751,9 @@ public class ValueService implements ValueServiceInterface {
             join value vr on vr.id = gr.rid and vr.node_id = :rangeNodeId
             where vf.data is not null and vd.data is not null
             """)
+                .replace("VF_DATA", vfDataExpr)
+                .replace("VD_DATA", vdDataExpr)
+                .replace("VR_DATA", vrDataExpr)
                 .replace("FP_DESC_WHERE", fpDescWhere)
                 .replace("DOMAIN_DESC_WHERE", domainDescWhere);
 
