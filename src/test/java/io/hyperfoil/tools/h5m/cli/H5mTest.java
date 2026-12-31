@@ -871,15 +871,15 @@ public class H5mTest {
 
         assertTrue(output.contains("Count: 33"), "Expected 33 total values\n" + output);
 
-        // Scoping via 'by itemSplit': alpha fingerprint matched to item1 range values only
-        assertTrue(output.contains("\"y\":20,\"fp1\":\"alpha\""), "Alpha should scope to y=20");
-        assertTrue(output.contains("\"y\":5,\"fp1\":\"alpha\""), "Alpha should scope to y=5");
-        assertTrue(output.contains("\"y\":70,\"fp1\":\"alpha\""), "Alpha should scope to y=70");
-
-        // Scoping via 'by itemSplit': beta fingerprint matched to item2 range values only
-        assertTrue(output.contains("\"y\":175,\"fp1\":\"beta\""), "Beta should scope to y=175");
-        assertTrue(output.contains("\"y\":150,\"fp1\":\"beta\""), "Beta should scope to y=150");
-        assertTrue(output.contains("\"y\":100,\"fp1\":\"beta\""), "Beta should scope to y=100");
+        // Intermediate groupBy node (itemSplit) is ephemeral — its data is nullified after processing.
+        // Scoping via 'by itemSplit': alpha fingerprint only triggers below-threshold at y=5,
+        // beta fingerprint only triggers above-threshold at y=175 and y=150 (in-range 20/70/100 do not fire).
+        assertTrue(output.contains("\"value\":5,\"bound\":10,\"direction\":\"below\""), "Alpha should trigger below at y=5\n" + output);
+        assertTrue(output.contains("\"value\":175,\"bound\":100,\"direction\":\"above\""), "Beta should trigger above at y=175\n" + output);
+        assertTrue(output.contains("\"value\":150,\"bound\":100,\"direction\":\"above\""), "Beta should trigger above at y=150\n" + output);
+        assertFalse(output.contains("\"value\":20,"), "In-range y=20 must not trigger violation\n" + output);
+        assertFalse(output.contains("\"value\":70,"), "In-range y=70 must not trigger violation\n" + output);
+        assertFalse(output.contains("\"value\":100,"), "In-range y=100 must not trigger violation\n" + output);
     }
 
     @Test

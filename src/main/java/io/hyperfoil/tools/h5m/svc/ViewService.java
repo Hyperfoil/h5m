@@ -58,6 +58,7 @@ public class ViewService implements ViewServiceInterface {
         ViewEntity entity = new ViewEntity(view.name(), folder);
         entity.components = new ArrayList<>();
 
+        boolean ephemeralChanged = false;
         if (view.components() != null) {
             for (int i = 0; i < view.components().size(); i++) {
                 ViewComponent vc = view.components().get(i);
@@ -69,6 +70,7 @@ public class ViewService implements ViewServiceInterface {
                 // Only upgrade AUTO → KEEP. Don't override explicit DISCARD.
                 if (node.ephemeral == EphemeralMode.AUTO) {
                     node.ephemeral = EphemeralMode.KEEP;
+                    ephemeralChanged = true;
                 }
                 ViewComponentEntity component = new ViewComponentEntity(
                     entity, node,
@@ -81,6 +83,9 @@ public class ViewService implements ViewServiceInterface {
 
         entity.persist();
         folder.views.add(entity);
+        if (ephemeralChanged) {
+            valueService.invalidateInFlightNodeGraphs();
+        }
         return apiMapper.toView(entity);
     }
 
@@ -98,6 +103,7 @@ public class ViewService implements ViewServiceInterface {
         // unique constraint violations on (view_id, header_name)
         entity.flush();
 
+        boolean ephemeralChanged = false;
         if (view.components() != null) {
             for (int i = 0; i < view.components().size(); i++) {
                 ViewComponent vc = view.components().get(i);
@@ -109,6 +115,7 @@ public class ViewService implements ViewServiceInterface {
                 // Only upgrade AUTO → KEEP. Don't override explicit DISCARD.
                 if (node.ephemeral == EphemeralMode.AUTO) {
                     node.ephemeral = EphemeralMode.KEEP;
+                    ephemeralChanged = true;
                 }
                 ViewComponentEntity component = new ViewComponentEntity(
                     entity, node,
@@ -120,6 +127,9 @@ public class ViewService implements ViewServiceInterface {
         }
 
         entity.persist();
+        if (ephemeralChanged) {
+            valueService.invalidateInFlightNodeGraphs();
+        }
         return apiMapper.toView(entity);
     }
 

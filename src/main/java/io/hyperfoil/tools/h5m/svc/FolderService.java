@@ -78,10 +78,14 @@ public class FolderService implements FolderServiceInterface {
 
     @Transactional
     public long create(FolderEntity entity){
+        boolean isUpdate = entity.id != null;
         if(entity.id == null){
             em.persist(entity);
         } else if(!entity.isPersistent()) {
             entity = em.merge(entity);
+        }
+        if (isUpdate && entity.id != null) {
+            valueService.invalidateFolderUploadMetadata(entity.id);
         }
         return entity.id;
     }
@@ -191,6 +195,9 @@ public class FolderService implements FolderServiceInterface {
     @Transactional
     public long update(FolderEntity folder){
         FolderEntity.persist(folder);
+        if (folder.id != null) {
+            valueService.invalidateFolderUploadMetadata(folder.id);
+        }
         return folder.id;
     }
 
@@ -202,6 +209,7 @@ public class FolderService implements FolderServiceInterface {
             throw new NotFoundException("Folder not found: " + id);
         }
 
+        valueService.invalidateFolderUploadMetadata(id);
         valueService.deleteForFolder(id);
         notificationService.deleteChannelsForFolder(id);
         processingService.deleteForFolder(id);
@@ -225,8 +233,9 @@ public class FolderService implements FolderServiceInterface {
         List<ValueEntity> uploads = valueService.getValues(root);
         JqValue merged = JqObject.EMPTY;
         for (ValueEntity upload : uploads) {
-            if (upload.data != null) {
-                JqValue schema = JqValues.typeStructure(upload.data);
+            JqValue data = valueService.resolveData(upload);
+            if (data != null) {
+                JqValue schema = JqValues.typeStructure(data);
                 merged = JqValues.mergeTypeStructures(merged, schema);
             }
         }
@@ -377,6 +386,7 @@ public class FolderService implements FolderServiceInterface {
 
         em.flush();
         em.merge(group);
+        valueService.invalidateFolderUploadMetadata(folder.id);
 
         Log.infof("Imported folder '%s' with %d nodes from %s", folderName, nodeArray.length(), inputPath);
         return apiMapper.toFolder(folder);

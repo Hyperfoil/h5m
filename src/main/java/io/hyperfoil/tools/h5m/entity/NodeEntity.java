@@ -62,9 +62,10 @@ public abstract class NodeEntity extends PanacheEntityBase implements Comparable
             joinColumns = @JoinColumn(name = "child_id"),
             inverseJoinColumns = @JoinColumn(name = "parent_id"),
             uniqueConstraints = @UniqueConstraint(columnNames = {"child_id", "parent_id"}),
-            indexes = @Index(name = "idx_node_edge_parent", columnList = "parent_id")
+            indexes = @Index(name = "idx_node_edge_parent", columnList = "parent_id, child_id")
     )
     @OrderColumn(name = "idx")
+    @Cache(usage = CacheConcurrencyStrategy.READ_WRITE)
     public List<NodeEntity> sources;
 
     public List<NodeEntity> getSources() {return sources;}
@@ -202,7 +203,7 @@ public abstract class NodeEntity extends PanacheEntityBase implements Comparable
     @Override
     public final int hashCode(){
         if(id != null){
-            return Objects.hash(id);
+            return 31 + Long.hashCode(id);
         }
         // hash source ids one level deep to avoid recursion on deep graphs
         int sourcesHash = 1;
@@ -210,7 +211,11 @@ public abstract class NodeEntity extends PanacheEntityBase implements Comparable
             Long sourceId = sources.get(i).id;
             sourcesHash = 31 * sourcesHash + (sourceId != null ? Long.hashCode(sourceId) : System.identityHashCode(sources.get(i)));
         }
-        return Objects.hash(name, operation, sourcesHash);
+        int h = 1;
+        h = 31 * h + Objects.hashCode(name);
+        h = 31 * h + Objects.hashCode(operation);
+        h = 31 * h + sourcesHash;
+        return h;
     }
 
     /**

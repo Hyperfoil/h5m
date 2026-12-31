@@ -1,17 +1,11 @@
 package io.hyperfoil.tools.h5m.api.notification;
 
 import io.hyperfoil.tools.h5m.api.NotificationMethod;
-import jakarta.json.Json;
-import jakarta.json.JsonObject;
-import jakarta.json.bind.annotation.JsonbTypeDeserializer;
-import jakarta.json.bind.serializer.DeserializationContext;
-import jakarta.json.bind.serializer.JsonbDeserializer;
-import jakarta.json.stream.JsonParser;
-import jakarta.json.stream.JsonParserFactory;
 import org.eclipse.microprofile.openapi.annotations.media.DiscriminatorMapping;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
 
-import java.lang.reflect.Type;
+import io.hyperfoil.tools.jjq.mapper.JqSubtype;
+import io.hyperfoil.tools.jjq.mapper.JqType;
 
 /**
  * Secret configuration for a notification plugin (API tokens, auth headers).
@@ -25,7 +19,6 @@ import java.lang.reflect.Type;
  * the configuration: {@code SLACK} and {@code GITHUB_ISSUE} carry a {@link TokenSecret},
  * {@code WEBHOOK} an {@link AuthHeaderSecret}. Email has no secret.
  */
-@JsonbTypeDeserializer(NotificationSecret.Deserializer.class)
 @Schema(
         description = "Plugin-specific secret; the 'method' property selects the variant (never returned from the server)",
         discriminatorProperty = "method",
@@ -35,27 +28,13 @@ import java.lang.reflect.Type;
                 @DiscriminatorMapping(value = "WEBHOOK", schema = AuthHeaderSecret.class),
         },
         oneOf = { TokenSecret.class, AuthHeaderSecret.class })
+@JqType(discriminator = "method", existingProperty = true, mappings = {
+        @JqSubtype(value = "SLACK", type = TokenSecret.class),
+        @JqSubtype(value = "GITHUB_ISSUE", type = TokenSecret.class),
+        @JqSubtype(value = "WEBHOOK", type = AuthHeaderSecret.class)
+})
 public sealed interface NotificationSecret permits TokenSecret, AuthHeaderSecret {
 
     /** The notification method this secret is for; serialized as the {@code method} discriminator. */
     NotificationMethod method();
-
-    class Deserializer implements JsonbDeserializer<NotificationSecret> {
-        private static final JsonParserFactory PARSER_FACTORY = Json.createParserFactory(null);
-
-        @Override
-        public NotificationSecret deserialize(JsonParser parser, DeserializationContext ctx, Type rtType) {
-            JsonObject obj = parser.getObject();
-            if (!obj.containsKey("method")) {
-                throw new IllegalArgumentException("Notification secret is missing the 'method' discriminator");
-            }
-            NotificationMethod method = NotificationMethod.valueOf(obj.getString("method"));
-            Class<? extends NotificationSecret> type = switch (method) {
-                case SLACK, GITHUB_ISSUE -> TokenSecret.class;
-                case WEBHOOK -> AuthHeaderSecret.class;
-                case EMAIL -> throw new IllegalArgumentException("Email notifications have no secret");
-            };
-            return ctx.deserialize(type, PARSER_FACTORY.createParser(obj));
-        }
-    }
 }

@@ -70,6 +70,13 @@ public class RelativeDifference extends NodeEntity implements DetectionNode {
         }
     }
 
+    private JqObject config() {
+        if (config == null || config.size() == 0) {
+            loadConfig();
+        }
+        return config;
+    }
+
     public void setNodes(NodeEntity fingerprint, NodeEntity groupBy, NodeEntity range, NodeEntity domain){
         List<NodeEntity> sources = new ArrayList<>();
         sources.add(fingerprint);
@@ -108,61 +115,61 @@ public class RelativeDifference extends NodeEntity implements DetectionNode {
 
     @Transient
     public double getThreshold(){
-        return config.get(THRESHOLD).asDouble(DEFAULT_THRESHOLD);
+        return config().get(THRESHOLD).asDouble(DEFAULT_THRESHOLD);
     }
     public void setThreshold(double threshold){
-        config = config.with(THRESHOLD, JqNumber.of(threshold));
+        config = config().with(THRESHOLD, JqNumber.of(threshold));
         operation = config.toJsonString();
     }
     @Transient
     public long getWindow(){
-        return config.get(WINDOW).asLong(DEFAULT_WINDOW);
+        return config().get(WINDOW).asLong(DEFAULT_WINDOW);
     }
     public void setWindow(long window){
-        config = config.with(WINDOW, JqNumber.of(window));
+        config = config().with(WINDOW, JqNumber.of(window));
         operation = config.toJsonString();
     }
     @Transient
     public long getMinPrevious(){
-        return config.get(MIN_PREVIOUS).asLong(DEFAULT_MIN_PREVIOUS);
+        return config().get(MIN_PREVIOUS).asLong(DEFAULT_MIN_PREVIOUS);
     }
     public void setMinPrevious(long minPrevious){
-        config = config.with(MIN_PREVIOUS, JqNumber.of(minPrevious));
+        config = config().with(MIN_PREVIOUS, JqNumber.of(minPrevious));
         operation = config.toJsonString();
     }
     @Transient
     public Filter getFilter(){
         try {
-            return Filter.valueOf(config.get(FILTER).asString(DEFAULT_FILTER.name()).toUpperCase());
+            return Filter.valueOf(config().get(FILTER).asString(DEFAULT_FILTER.name()).toUpperCase());
         } catch (IllegalArgumentException e) {
             return DEFAULT_FILTER;
         }
     }
     public void setFilter(Filter filter){
-        config = config.with(FILTER, JqString.of(filter.name()));
+        config = config().with(FILTER, JqString.of(filter.name()));
         operation = config.toJsonString();
     }
 
     @Transient
     public Filter getDomainFilter(){
         try {
-            return Filter.valueOf(config.get(DOMAIN_FILTER).asString(DEFAULT_FILTER.name()).toUpperCase());
+            return Filter.valueOf(config().get(DOMAIN_FILTER).asString(DEFAULT_FILTER.name()).toUpperCase());
         }catch (IllegalArgumentException e){
             return DEFAULT_FILTER;
         }
     }
     public void setDomainFilter(Filter filter){
-        config = config.with(DOMAIN_FILTER, JqString.of(filter.name()));
+        config = config().with(DOMAIN_FILTER, JqString.of(filter.name()));
         operation = config.toJsonString();
     }
 
     @Transient
     public String getFingerprintFilter(){
-        return config.has(FINGERPRINT_FILTER) ? config.get(FINGERPRINT_FILTER).asString(null) : null;
+        return config().has(FINGERPRINT_FILTER) ? config().get(FINGERPRINT_FILTER).asString(null) : null;
     }
     @Override
     public void setFingerprintFilter(String fingerprintFilter){
-        config = config.with(FINGERPRINT_FILTER, JqString.of(fingerprintFilter));
+        config = config().with(FINGERPRINT_FILTER, JqString.of(fingerprintFilter));
         operation = config.toJsonString();
     }
 

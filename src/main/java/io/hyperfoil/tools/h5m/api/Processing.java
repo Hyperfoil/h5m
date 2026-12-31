@@ -3,6 +3,7 @@ package io.hyperfoil.tools.h5m.api;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
 
 import java.util.List;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 /**
  * Immutable snapshot of a tracked processing operation's progress.
@@ -10,6 +11,7 @@ import java.util.List;
  * recalculations (multiple values, {@code total=N}).
  */
 @Schema(description = "Progress snapshot of a pipeline processing operation (ingestion or recalculation)")
+@JqMapped
 public record Processing(
         @Schema(description = "ID of the root node (ingestion) or target node (recalculation)")
         long nodeId,

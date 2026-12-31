@@ -84,7 +84,11 @@ public class ProcessingService implements ProcessingServiceInterface {
         ActivityTracker tracker = byRootValueId.computeIfAbsent(rootValueId, _ -> new ActivityTracker(nodeId, List.of(rootValueId), folderName, 1));
         tracker.afterCleanup = tracker.future.whenComplete((_, t) -> {
             byRootValueId.remove(rootValueId);
-            workService.runInNewTransaction(() -> completeIngestion(rootValueId, t));
+            try {
+                workService.runInNewTransaction(() -> completeIngestion(rootValueId, t));
+            } finally {
+                valueService.clearInFlightUpload(rootValueId);
+            }
         });
         return tracker;
     }
@@ -98,10 +102,15 @@ public class ProcessingService implements ProcessingServiceInterface {
                 entity.completed = true;
             }
         }
-        int nullified = valueService.nullifyEphemeralData(rootValueId);
-        if (nullified > 0) {
-            Log.debugf("Nullified data for %d ephemeral values (root value %d)", nullified, rootValueId);
-            em.getEntityManagerFactory().getCache().evict(ValueEntity.class);
+        if (error != null || !valueService.canSkipEphemeralNullification(rootValueId)) {
+            int nullified = valueService.nullifyEphemeralData(rootValueId);
+            if (nullified > 0) {
+                Log.debugf("Nullified data for %d ephemeral values (root value %d)", nullified, rootValueId);
+            }
+        }
+        int evicted = valueService.evictCompletedUploadCache(rootValueId);
+        if (evicted > 0) {
+            Log.debugf("Evicted %d completed-upload values from 2LC (root value %d)", evicted, rootValueId);
         }
     }
 
@@ -195,14 +204,7 @@ public class ProcessingService implements ProcessingServiceInterface {
         if (tracker == null) {
             return true;
         }
-        try {
-            tracker.getFuture().get(timeout, unit);
-            return true;
-        } catch (TimeoutException e) {
-            return false;
-        } catch (Exception e) {
-            return true;
-        }
+        return awaitTracker(tracker, timeout, unit);
     }
 
     @Override
@@ -211,8 +213,25 @@ public class ProcessingService implements ProcessingServiceInterface {
         if (tracker == null) {
             return true;
         }
+        return awaitTracker(tracker, timeout, unit);
+    }
+
+    /**
+     * Waits for processing to finish AND for the asynchronous cleanup
+     * transaction (completing the ProcessingEntity and nullifying ephemeral
+     * data) to commit. Without the second wait, callers resume while cleanup
+     * still writes, which races into SQLITE_BUSY_SNAPSHOT when the caller's
+     * next transaction starts with a read before writing.
+     */
+    private boolean awaitTracker(ActivityTracker tracker, long timeout, TimeUnit unit) {
+        long deadline = System.nanoTime() + unit.toNanos(timeout);
         try {
             tracker.getFuture().get(timeout, unit);
+            CompletableFuture<Void> cleanup = tracker.afterCleanup;
+            if (cleanup != null) {
+                long remaining = Math.max(0, deadline - System.nanoTime());
+                cleanup.get(remaining, TimeUnit.NANOSECONDS);
+            }
             return true;
         } catch (TimeoutException e) {
             return false;
@@ -396,9 +415,8 @@ public class ProcessingService implements ProcessingServiceInterface {
                     }
                     for (ValueEntity rootValue : rootValues) {
                         valueService.nullifyEphemeralData(rootValue.id);
+                        valueService.evictCompletedUploadCache(rootValue.id);
                     }
-                    // Evict cached ValueEntity instances since data was nullified via native SQL
-                    em.getEntityManagerFactory().getCache().evict(ValueEntity.class);
                 }));
             });
         } else {
@@ -442,6 +460,7 @@ public class ProcessingService implements ProcessingServiceInterface {
      * @throws IllegalArgumentException if the node is not found or has no group
      */
     public Processing recalculateNode(long nodeId){
+        valueService.invalidateInFlightNodeGraphs();
         return workService.callInNewTransaction(() -> {
             NodeEntity targetNode = NodeEntity.findById(nodeId);
             if(targetNode == null){
@@ -507,8 +526,8 @@ public class ProcessingService implements ProcessingServiceInterface {
                             if (nullified > 0) {
                                 Log.debugf("Nullified data for %d ephemeral values (root %d)", nullified, rootValue.id);
                             }
+                            valueService.evictCompletedUploadCache(rootValue.id);
                         }
-                        em.getEntityManagerFactory().getCache().evict(ValueEntity.class);
                     }
                 });
             });
@@ -596,12 +615,17 @@ public class ProcessingService implements ProcessingServiceInterface {
         boolean hasNonAnalysisChild = false;
         boolean isAnalysisSource = false;
         for (NodeEntity other : allGroupNodes) {
-            if (other.sources != null && other.sources.stream()
-                    .anyMatch(s -> s.getId().equals(node.getId()))) {
-                if (other.type().isAnalysis()) {
-                    isAnalysisSource = true;
-                } else {
-                    hasNonAnalysisChild = true;
+            if (other.sources == null) continue;
+            for (int i = 0; i < other.sources.size(); i++) {
+                if (other.sources.get(i).getId().equals(node.getId())) {
+                    if (other.type().isAnalysis()) {
+                        // Detection nodes wire groupBy at idx=1 (only ancestry is used, never data)
+                        if (!other.type().isDetection() || i != 1) {
+                            isAnalysisSource = true;
+                        }
+                    } else {
+                        hasNonAnalysisChild = true;
+                    }
                 }
             }
         }

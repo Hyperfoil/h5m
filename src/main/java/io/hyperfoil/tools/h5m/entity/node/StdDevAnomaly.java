@@ -53,11 +53,11 @@ public class StdDevAnomaly extends NodeEntity implements DetectionNode {
     public StdDevAnomaly(String name, StdDevAnomalyConfig sd) {
         super(name, "");
         config = new Json();
-        config.set(WINDOW_SIZE, sd.windowSize());
-        config.set(DEVIATIONS, sd.deviations());
-        if (sd.direction() != null) config.set(DIRECTION, sd.direction().name());
-        config.set(MIN_DATA_POINTS, sd.minDataPoints());
-        if (sd.fingerprintFilter() != null) config.set(FINGERPRINT_FILTER, sd.fingerprintFilter());
+        config().set(WINDOW_SIZE, sd.windowSize());
+        config().set(DEVIATIONS, sd.deviations());
+        if (sd.direction() != null) config().set(DIRECTION, sd.direction().name());
+        config().set(MIN_DATA_POINTS, sd.minDataPoints());
+        if (sd.fingerprintFilter() != null) config().set(FINGERPRINT_FILTER, sd.fingerprintFilter());
         operation = config.toString();
     }
 
@@ -75,6 +75,13 @@ public class StdDevAnomaly extends NodeEntity implements DetectionNode {
                 config = new Json();
             }
         }
+    }
+
+    private Json config() {
+        if (config == null || config.isEmpty()) {
+            loadConfig();
+        }
+        return config;
     }
 
     /**
@@ -120,11 +127,11 @@ public class StdDevAnomaly extends NodeEntity implements DetectionNode {
 
     @Transient
     public int getWindowSize() {
-        return (int) config.getLong(WINDOW_SIZE, DEFAULT_WINDOW_SIZE);
+        return (int) config().getLong(WINDOW_SIZE, DEFAULT_WINDOW_SIZE);
     }
 
     public void setWindowSize(int windowSize) {
-        config.set(WINDOW_SIZE, windowSize);
+        config().set(WINDOW_SIZE, windowSize);
         operation = config.toString();
     }
 
@@ -132,19 +139,19 @@ public class StdDevAnomaly extends NodeEntity implements DetectionNode {
     public double getDeviations() {
         // Use Number cast instead of Json.getDouble() to handle BigDecimal values
         // parsed by Json.fromString() (see yaup#41)
-        Object val = config.get(DEVIATIONS);
+        Object val = config().get(DEVIATIONS);
         if (val instanceof Number n) return n.doubleValue();
         return DEFAULT_DEVIATIONS;
     }
 
     public void setDeviations(double deviations) {
-        config.set(DEVIATIONS, deviations);
+        config().set(DEVIATIONS, deviations);
         operation = config.toString();
     }
 
     @Transient
     public StdDevAnomalyConfig.Direction getDirection() {
-        String dir = config.getString(DIRECTION);
+        String dir = config().getString(DIRECTION);
         if (dir == null || dir.isBlank()) return DEFAULT_DIRECTION;
         try {
             return StdDevAnomalyConfig.Direction.valueOf(dir);
@@ -154,29 +161,29 @@ public class StdDevAnomaly extends NodeEntity implements DetectionNode {
     }
 
     public void setDirection(StdDevAnomalyConfig.Direction direction) {
-        config.set(DIRECTION, direction.name());
+        config().set(DIRECTION, direction.name());
         operation = config.toString();
     }
 
     @Transient
     public int getMinDataPoints() {
-        return (int) config.getLong(MIN_DATA_POINTS, DEFAULT_MIN_DATA_POINTS);
+        return (int) config().getLong(MIN_DATA_POINTS, DEFAULT_MIN_DATA_POINTS);
     }
 
     public void setMinDataPoints(int minDataPoints) {
-        config.set(MIN_DATA_POINTS, minDataPoints);
+        config().set(MIN_DATA_POINTS, minDataPoints);
         operation = config.toString();
     }
 
     @Override
     @Transient
     public String getFingerprintFilter() {
-        return config.getString(FINGERPRINT_FILTER);
+        return config().getString(FINGERPRINT_FILTER);
     }
 
     @Override
     public void setFingerprintFilter(String fingerprintFilter) {
-        config.set(FINGERPRINT_FILTER, fingerprintFilter);
+        config().set(FINGERPRINT_FILTER, fingerprintFilter);
         operation = config.toString();
     }
 

@@ -4,8 +4,10 @@ import java.util.List;
 
 import jakarta.validation.constraints.Pattern;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 @Schema(description = "A group of nodes forming a transformation pipeline")
+@JqMapped
 public record NodeGroup(
         @Schema(description = "Unique group ID") Long id,
         @Schema(description = "Group name")

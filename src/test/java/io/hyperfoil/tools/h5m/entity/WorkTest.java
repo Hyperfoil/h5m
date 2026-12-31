@@ -5,11 +5,15 @@ import io.hyperfoil.tools.h5m.entity.node.FingerprintNode;
 import io.hyperfoil.tools.h5m.entity.node.JqNode;
 import io.hyperfoil.tools.h5m.entity.node.RelativeDifference;
 import io.hyperfoil.tools.h5m.entity.node.RootNode;
+import io.hyperfoil.tools.h5m.entity.node.StdDevAnomaly;
 import io.hyperfoil.tools.h5m.entity.work.Work;
 import io.quarkus.test.junit.QuarkusTest;
 import org.junit.jupiter.api.Test;
 
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Objects;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -117,5 +121,50 @@ public class WorkTest {
         Work wTwo = new Work(two,null, List.of(value2.id));
 
         assertFalse(wTwo.dependsOn(wOne));
+    }
+
+    @Test
+    public void equals_and_hashCode_single_multi_and_cumulative_works() {
+        NodeEntity root = new RootNode();
+        root.id = 1L;
+        NodeEntity n1 = new JqNode("n1", ".a");
+        n1.id = 10L;
+        NodeEntity n1Copy = new JqNode("n1", ".a");
+        n1Copy.id = 10L;
+        NodeEntity n2 = new JqNode("n2", ".b");
+        n2.id = 20L;
+
+        // NodeEntity.hashCode parity with Objects.hash(id)
+        assertEquals(Objects.hash(10L), n1.hashCode());
+        assertEquals(n1.hashCode(), n1Copy.hashCode());
+
+        // Single persisted active node fast path
+        Work w1 = new Work(n1, List.of(root), List.of(100L));
+        Work w1Eq = new Work(n1Copy, List.of(root), List.of(100L));
+        Work w1DiffVal = new Work(n1Copy, List.of(root), List.of(101L));
+        Work w2 = new Work(n2, List.of(root), List.of(100L));
+        assertEquals(w1, w1Eq);
+        assertEquals(w1.hashCode(), w1Eq.hashCode());
+        assertNotEquals(w1, w1DiffVal);
+        assertNotEquals(w1, w2);
+
+        // Multi-node set equality and order-independent hashCode
+        Set<NodeEntity> orderA = new LinkedHashSet<>(List.of(n1, n2));
+        Set<NodeEntity> orderB = new LinkedHashSet<>(List.of(n2, n1));
+        Work multiA = new Work(orderA, List.of(root), List.of(100L));
+        Work multiB = new Work(orderB, List.of(root), List.of(100L));
+        assertEquals(multiA, multiB);
+        assertEquals(multiA.hashCode(), multiB.hashCode());
+        assertNotEquals(w1, multiA);
+
+        // Cumulative work ignores sourceValueIds in both equals and hashCode
+        StdDevAnomaly sd1 = new StdDevAnomaly();
+        sd1.id = 30L;
+        StdDevAnomaly sd2 = new StdDevAnomaly();
+        sd2.id = 30L;
+        Work cum1 = new Work(sd1, List.of(root), List.of(100L));
+        Work cum2 = new Work(sd2, List.of(root), List.of(200L));
+        assertEquals(cum1, cum2);
+        assertEquals(cum1.hashCode(), cum2.hashCode());
     }
 }

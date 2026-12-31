@@ -9,6 +9,8 @@ import io.hyperfoil.tools.h5m.api.svc.FolderServiceInterface;
 import io.hyperfoil.tools.h5m.api.svc.ValueServiceInterface;
 import io.hyperfoil.tools.h5m.api.svc.ProcessingServiceInterface;
 import io.hyperfoil.tools.h5m.svc.AuthorizationService;
+import io.hyperfoil.tools.h5m.svc.UploadPayloadCodec;
+import io.hyperfoil.tools.h5m.svc.ValueService;
 import io.quarkus.runtime.configuration.MemorySize;
 import io.quarkus.security.Authenticated;
 import jakarta.annotation.security.PermitAll;
@@ -50,6 +52,9 @@ public class FolderResource {
 
     @Inject
     ValueServiceInterface valueService;
+
+    @Inject
+    ValueService valueServiceImpl;
 
     @Inject
     ProcessingServiceInterface processingService;
@@ -155,7 +160,9 @@ public class FolderResource {
         }
 
         try {
-            return valueService.createRootValue(id, JqValues.parse(bytes));
+            JqValue data = JqValues.parseDocument(bytes).toLazyJqValue();
+            UploadPayloadCodec.PreparedPayload prepared = UploadPayloadCodec.compress(bytes);
+            return valueServiceImpl.createRootValue(id, data, prepared);
         } catch (Exception e) {
             throw new BadRequestException("Invalid JSON: " + e.getMessage());
         }

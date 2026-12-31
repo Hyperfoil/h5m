@@ -11,6 +11,7 @@ import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 @Entity
@@ -19,6 +20,7 @@ public class JqNode extends NodeEntity {
     public static String SOURCE_PREFIX="{";
     public static String SOURCE_SUFFIX="}:";
     public static String SOURCE_SEPARATOR=",";
+    private static final Pattern NULL_INPUT_PATTERN = Pattern.compile(".*(?<!\\.)\\binputs\\b.*");
 
     //{ sourceFqdn, ...}:...
     public static JqNode parse(String name, String input, Function<String,List<NodeEntity>> nodeFn){
@@ -93,7 +95,7 @@ public class JqNode extends NodeEntity {
     //detect if the jq command is processing the inputs together
     public static boolean isNullInput(String command){
         // Match the jq builtin `inputs` as a standalone word, but not `.inputs` (field access)
-        return command.matches(".*(?<!\\.)\\binputs\\b.*");
+        return command.contains("inputs") && NULL_INPUT_PATTERN.matcher(command).matches();
     }
 
     @Override

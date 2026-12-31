@@ -8,11 +8,13 @@ import org.eclipse.microprofile.openapi.annotations.enums.SchemaType;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
 
 import java.util.List;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 /**
  * Configuration for the Email notification plugin
  */
 @Schema(description = "Configuration for the Email notification plugin")
+@JqMapped
 public record EmailConfig(
         NotificationMethod method,
         @NotEmpty @Schema(type = SchemaType.ARRAY, implementation = EmailAddress.class) List<@NotNull @Email String> to,

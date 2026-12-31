@@ -181,6 +181,7 @@ public class NodeResource {
             throw new BadRequestException("Detection and root nodes cannot be set to ephemeral");
         }
         node.ephemeral = ephemeralMode;
+        valueService.invalidateInFlightNodeGraphs();
         if (ephemeralMode == EphemeralMode.DISCARD) {
             // Only nullify existing data if no ingestion is in progress for this folder
             FolderEntity folder = FolderEntity.find("group.id", node.group.id).firstResult();

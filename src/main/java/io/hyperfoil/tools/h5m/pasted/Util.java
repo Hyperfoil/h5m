@@ -7,8 +7,11 @@ import io.hyperfoil.tools.jjq.value.JqNumber;
 import io.hyperfoil.tools.jjq.value.JqObject;
 import io.hyperfoil.tools.jjq.value.JqString;
 import io.hyperfoil.tools.jjq.value.JqValue;
+import io.hyperfoil.tools.jjq.value.JqValues;
 import org.graalvm.polyglot.Value;
 import org.graalvm.polyglot.proxy.Proxy;
+
+import java.util.Set;
 
 public class Util {
 
@@ -59,42 +62,75 @@ public class Util {
      * Convert a GraalVM polyglot Value with members to JqObject.
      */
     public static JqObject convertToJqObject(Value value) {
-        JqObject.Builder builder = JqObject.builder();
-        for (String key : value.getMemberKeys()) {
+        if (value.isProxyObject() && value.asProxyObject() instanceof ProxyJqObject proxyObj) {
+            return proxyObj.getJqObject();
+        }
+        Set<String> memberKeys = value.getMemberKeys();
+        int size = memberKeys.size();
+        if (size == 0) {
+            return JqObject.EMPTY;
+        }
+        String[] keys = new String[size];
+        JqValue[] values = new JqValue[size];
+        int i = 0;
+        for (String key : memberKeys) {
+            keys[i] = JqValues.internFieldName(key);
             Value element = value.getMember(key);
             if (element == null || element.isNull()) {
-                builder.put(key, JqNull.NULL);
+                values[i] = JqNull.NULL;
+            } else if (element.isProxyObject()) {
+                Proxy p = element.asProxyObject();
+                if (p instanceof ProxyJqArray proxyArr) {
+                    values[i] = proxyArr.getJqArray();
+                } else if (p instanceof ProxyJqObject proxyObj) {
+                    values[i] = proxyObj.getJqObject();
+                } else {
+                    values[i] = JqString.of(p.toString());
+                }
             } else if (element.isBoolean()) {
-                builder.put(key, element.asBoolean());
+                values[i] = JqBoolean.of(element.asBoolean());
             } else if (element.isNumber()) {
                 double v = element.asDouble();
                 if (v == Math.rint(v)) {
-                    builder.put(key, element.asLong());
+                    values[i] = JqNumber.of(element.asLong());
                 } else {
-                    builder.put(key, v);
+                    values[i] = JqNumber.of(v);
                 }
             } else if (element.isString()) {
-                builder.put(key, element.asString());
+                values[i] = JqString.of(element.asString());
             } else if (element.hasArrayElements()) {
-                builder.put(key, convertToJqArray(element));
+                values[i] = convertToJqArray(element);
             } else if (element.hasMembers()) {
-                builder.put(key, convertToJqObject(element));
+                values[i] = convertToJqObject(element);
             } else {
-                builder.put(key, element.toString());
+                values[i] = JqString.of(element.toString());
             }
+            i++;
         }
-        return builder.build();
+        return JqObject.ofArrays(keys, values, i);
     }
 
     /**
      * Convert a GraalVM polyglot Value with array elements to JqArray.
      */
     public static JqArray convertToJqArray(Value value) {
+        if (value.isProxyObject() && value.asProxyObject() instanceof ProxyJqArray proxyArr) {
+            return proxyArr.getJqArray();
+        }
         JqValue[] elements = new JqValue[(int) value.getArraySize()];
         for (int i = 0; i < elements.length; i++) {
             Value element = value.getArrayElement(i);
             if (element == null || element.isNull()) {
                 elements[i] = JqNull.NULL;
+            } else if (element.isProxyObject()) {
+                Proxy p = element.asProxyObject();
+                if (p instanceof ProxyJqArray proxyArr) {
+                    elements[i] = proxyArr.getJqArray();
+                } else if (p instanceof ProxyJqObject proxyObj) {
+                    elements[i] = proxyObj.getJqObject();
+                } else {
+                    elements[i] = JqString.of(p.toString());
+                }
             } else if (element.isBoolean()) {
                 elements[i] = JqBoolean.of(element.asBoolean());
             } else if (element.isNumber()) {
@@ -114,7 +150,7 @@ public class Util {
                 elements[i] = JqString.of(element.toString());
             }
         }
-        return JqArray.of(elements);
+        return JqArray.ofTrusted(elements);
     }
 
     /**

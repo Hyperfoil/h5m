@@ -6,6 +6,7 @@ import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Pattern;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 /**
  * A notification channel configured on a folder.
@@ -15,6 +16,7 @@ import org.eclipse.microprofile.openapi.annotations.media.Schema;
  * entity's secret data, so the secret is never returned from the server.
  */
 @Schema(description = "Notification channel for a folder (the secret is write-only and never returned)")
+@JqMapped
 public record NotificationChannel(
         @Schema(description = "Unique channel ID") Long id,
         @Schema(description = "Channel name (optional; auto-generated if absent)")

@@ -75,6 +75,13 @@ public class FixedThreshold extends NodeEntity implements DetectionNode {
         }
     }
 
+    private JqObject config() {
+        if (config == null || config.size() == 0) {
+            loadConfig();
+        }
+        return config;
+    }
+
     public void setNodes(NodeEntity fingerprint, NodeEntity groupBy, NodeEntity range) {
         List<NodeEntity> sources = new ArrayList<>();
         sources.add(fingerprint);
@@ -100,61 +107,61 @@ public class FixedThreshold extends NodeEntity implements DetectionNode {
 
     @Transient
     public double getMin() {
-        return config.get(MIN).asDouble(Double.NaN);
+        return config().get(MIN).asDouble(Double.NaN);
     }
 
     public void setMin(double min) {
-        config = config.with(MIN, io.hyperfoil.tools.jjq.value.JqNumber.of(min));
+        config = config().with(MIN, io.hyperfoil.tools.jjq.value.JqNumber.of(min));
         operation = config.toJsonString();
     }
 
     @Transient
     public double getMax() {
-        return config.get(MAX).asDouble(Double.NaN);
+        return config().get(MAX).asDouble(Double.NaN);
     }
 
     public void setMax(double max) {
-        config = config.with(MAX, io.hyperfoil.tools.jjq.value.JqNumber.of(max));
+        config = config().with(MAX, io.hyperfoil.tools.jjq.value.JqNumber.of(max));
         operation = config.toJsonString();
     }
 
     @Transient
     public boolean isMinEnabled() {
-        return config.has(MIN);
+        return config().has(MIN);
     }
 
     @Transient
     public boolean isMaxEnabled() {
-        return config.has(MAX);
+        return config().has(MAX);
     }
 
     @Transient
     public boolean isMinInclusive() {
-        return config.get(MIN_INCLUSIVE).asBoolean(true);
+        return config().get(MIN_INCLUSIVE).asBoolean(true);
     }
 
     public void setMinInclusive(boolean minInclusive) {
-        config = config.with(MIN_INCLUSIVE, io.hyperfoil.tools.jjq.value.JqBoolean.of(minInclusive));
+        config = config().with(MIN_INCLUSIVE, io.hyperfoil.tools.jjq.value.JqBoolean.of(minInclusive));
         operation = config.toJsonString();
     }
 
     @Transient
     public boolean isMaxInclusive() {
-        return config.get(MAX_INCLUSIVE).asBoolean(true);
+        return config().get(MAX_INCLUSIVE).asBoolean(true);
     }
 
     public void setMaxInclusive(boolean maxInclusive) {
-        config = config.with(MAX_INCLUSIVE, io.hyperfoil.tools.jjq.value.JqBoolean.of(maxInclusive));
+        config = config().with(MAX_INCLUSIVE, io.hyperfoil.tools.jjq.value.JqBoolean.of(maxInclusive));
         operation = config.toJsonString();
     }
 
     @Transient
     public String getFingerprintFilter() {
-        return config.has(FINGERPRINT_FILTER) ? config.get(FINGERPRINT_FILTER).asString(null) : null;
+        return config().has(FINGERPRINT_FILTER) ? config().get(FINGERPRINT_FILTER).asString(null) : null;
     }
     @Override
     public void setFingerprintFilter(String fingerprintFilter) {
-        config = config.with(FINGERPRINT_FILTER, io.hyperfoil.tools.jjq.value.JqString.of(fingerprintFilter));
+        config = config().with(FINGERPRINT_FILTER, io.hyperfoil.tools.jjq.value.JqString.of(fingerprintFilter));
         operation = config.toJsonString();
     }
 

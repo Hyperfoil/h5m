@@ -19,6 +19,9 @@ public class NodeGroupService implements NodeGroupServiceInterface {
     @Inject
     ApiMapper apiMapper;
 
+    @Inject
+    ValueService valueService;
+
     @Transactional
     public long create(NodeGroupEntity group){
         if(!group.isPersistent()){
@@ -52,6 +55,7 @@ public class NodeGroupService implements NodeGroupServiceInterface {
 
         }else{
             group.persist();
+            valueService.invalidateInFlightNodeGraphs();
         }
         return group.id;
     }
@@ -60,6 +64,7 @@ public class NodeGroupService implements NodeGroupServiceInterface {
     public void delete(Long groupId){
         if(groupId != null){
             NodeGroupEntity.deleteById(groupId);
+            valueService.invalidateInFlightNodeGraphs();
         }
     }
 }

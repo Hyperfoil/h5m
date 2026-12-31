@@ -3,8 +3,10 @@ package io.hyperfoil.tools.h5m.api.node;
 import jakarta.validation.constraints.DecimalMin;
 import jakarta.validation.constraints.Positive;
 import org.eclipse.microprofile.openapi.annotations.media.Schema;
+import io.hyperfoil.tools.jjq.mapper.JqMapped;
 
 @Schema(description = "Configuration for the Relative Difference detection algorithm")
+@JqMapped
 public record RelativeDifferenceConfig(
         Filter filter,
         Filter domainFilter,
